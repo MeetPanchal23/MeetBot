@@ -20,11 +20,14 @@ import email_notifier
 import job_engine
 import job_scraper
 import resume_manager
+import vacancy_verifier
 
 
 class TestJobHunterSystem(unittest.TestCase):
     def setUp(self):
         gc.collect()
+        config.DB_FILE = TEST_DB
+        config.RESUME_STORAGE_DIR = TEST_RESUME_DIR
         if TEST_DB.exists():
             TEST_DB.unlink()
         if TEST_RESUME_DIR.exists():
@@ -32,6 +35,7 @@ class TestJobHunterSystem(unittest.TestCase):
         chat_cleaner.init_db()
         bot._SCHEDULER_TASK = None
         bot._CLEANER_TASK = None
+        bot._SCAN_LOCK = None
 
     def tearDown(self):
         gc.collect()
@@ -211,12 +215,21 @@ class TestJobHunterSystem(unittest.TestCase):
                 if not first_task.done():
                     self.assertIs(bot._SCHEDULER_TASK, first_task)
 
-            # TEST 2, 3, 4: Automatic scan discovers new job -> notifies Telegram & Gmail
+            # TEST 2, 3, 4: Automatic scan discovers new OPEN job -> notifies Telegram & Gmail
+            open_vres = vacancy_verifier.VacancyVerificationResult(
+                vacancy_status=vacancy_verifier.STATUS_OPEN,
+                is_accepting_applications=True,
+                http_status=200,
+                confidence=0.90,
+                evidence="Mock verified active application CTA",
+                application_deadline="2026-12-30",
+            )
             with patch.object(config, "get_subscribers", return_value={12345}), \
                  patch.object(config, "SMTP_USER", "sender@gmail.com"), \
                  patch.object(config, "SMTP_APP_PASSWORD", "abcd1234efgh5678"), \
                  patch.object(config, "NOTIFICATION_EMAIL", "panchalmeet548@gmail.com"), \
                  patch("job_scraper.fetch_all_jobs_with_report", return_value=([sample_job], {"Freshersworld": {"status": "ok", "count": 1}})), \
+                 patch("vacancy_verifier.verify_vacancy_status", return_value=open_vres), \
                  patch("smtplib.SMTP_SSL") as mock_ssl:
                 mock_server = MagicMock()
                 mock_ssl.return_value.__enter__.return_value = mock_server

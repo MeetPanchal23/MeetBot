@@ -38,12 +38,14 @@ def run_diagnostics():
         conn.close()
 
         job_stats = chat_cleaner.get_job_stats()
+        v_counts = chat_cleaner.get_vacancy_status_counts()
         print(f"   ✅ Database Active: {db_path.name}")
         print(f"   • Tracked Messages       : {total_msgs} (Auto-expiring: {unpinned_msgs}, Pinned: {pinned_msgs})")
         print(
             f"   • Tracked Jobs           : {job_stats['total']} "
             f"(Full Stack: {job_stats['full_stack']} | AI/ML: {job_stats['ai_ml']} | Applied: {job_stats['applied']})"
         )
+        print(f"   • Vacancy Statuses       : {v_counts}")
     else:
         print("   ℹ️ Database not created yet. It initializes automatically on startup.")
 

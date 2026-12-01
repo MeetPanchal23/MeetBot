@@ -85,7 +85,20 @@ def init_db():
                 notified_email INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'new',
                 discovered_at REAL NOT NULL,
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                first_posted_at TEXT DEFAULT '',
+                last_verified_at REAL DEFAULT 0,
+                last_status_change_at REAL DEFAULT 0,
+                vacancy_status TEXT NOT NULL DEFAULT 'UNDER_VERIFICATION',
+                application_deadline TEXT DEFAULT '',
+                closure_evidence TEXT DEFAULT '',
+                verification_attempts INTEGER NOT NULL DEFAULT 0,
+                last_http_status INTEGER DEFAULT 0,
+                status_confidence REAL DEFAULT 0.0,
+                is_accepting_applications INTEGER NOT NULL DEFAULT 0,
+                last_notified_status TEXT DEFAULT '',
+                status_change_notified_at REAL DEFAULT 0,
+                merged_sources TEXT DEFAULT '[]'
             );
         """)
         # Safe forward migration if DB already existed before new columns
@@ -97,6 +110,19 @@ def init_db():
             ("original_url", "TEXT DEFAULT ''"),
             ("posted_date", "TEXT DEFAULT ''"),
             ("poster_url", "TEXT DEFAULT ''"),
+            ("first_posted_at", "TEXT DEFAULT ''"),
+            ("last_verified_at", "REAL DEFAULT 0"),
+            ("last_status_change_at", "REAL DEFAULT 0"),
+            ("vacancy_status", "TEXT NOT NULL DEFAULT 'UNDER_VERIFICATION'"),
+            ("application_deadline", "TEXT DEFAULT ''"),
+            ("closure_evidence", "TEXT DEFAULT ''"),
+            ("verification_attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_http_status", "INTEGER DEFAULT 0"),
+            ("status_confidence", "REAL DEFAULT 0.0"),
+            ("is_accepting_applications", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_notified_status", "TEXT DEFAULT ''"),
+            ("status_change_notified_at", "REAL DEFAULT 0"),
+            ("merged_sources", "TEXT DEFAULT '[]'"),
         ):
             if col_name not in existing_cols:
                 cursor.execute(f"ALTER TABLE jobs_seen ADD COLUMN {col_name} {col_def};")
@@ -106,8 +132,24 @@ def init_db():
             ON jobs_seen (track, status, discovered_at);
         """)
         cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_jobs_vacancy_status
+            ON jobs_seen (vacancy_status, last_verified_at);
+        """)
+        cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_jobs_dedup_keys
             ON jobs_seen (platform_job_id, apply_url, company, title);
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS vacancy_status_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                previous_status TEXT NOT NULL,
+                new_status TEXT NOT NULL,
+                http_status INTEGER DEFAULT 0,
+                confidence REAL DEFAULT 0.0,
+                evidence TEXT DEFAULT '',
+                verified_at REAL NOT NULL
+            );
         """)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS scan_logs (
@@ -542,9 +584,52 @@ def is_job_seen(
         conn.close()
 
 
+def _merge_duplicate_job_record(cursor: sqlite3.Cursor, existing_id: int, job_data: Dict[str, Any], now: float):
+    """
+    Merges metadata from a duplicate cross-platform sighting into the original vacancy
+    without creating a second record or resetting notification flags.
+    """
+    cursor.execute("SELECT * FROM jobs_seen WHERE id = ? LIMIT 1;", (existing_id,))
+    row = cursor.fetchone()
+    if not row:
+        return
+    existing = dict(row)
+    try:
+        merged_sources = json.loads(existing.get("merged_sources") or "[]")
+    except Exception:
+        merged_sources = []
+    if existing.get("source") and existing["source"] not in merged_sources:
+        merged_sources.append(existing["source"])
+    new_src = (job_data.get("source") or "").strip()
+    if new_src and new_src not in merged_sources:
+        merged_sources.append(new_src)
+
+    updates = ["merged_sources = ?", "updated_at = ?"]
+    params: List[Any] = [json.dumps(merged_sources, ensure_ascii=False), now]
+
+    for col, key in (
+        ("first_posted_at", "first_posted_at"),
+        ("posted_date", "posted_date"),
+        ("application_deadline", "application_deadline"),
+        ("poster_url", "poster_url"),
+        ("original_url", "original_url"),
+    ):
+        if not existing.get(col) and job_data.get(key):
+            updates.append(f"{col} = ?")
+            params.append(job_data[key])
+
+    if len(job_data.get("description") or "") > len(existing.get("description") or ""):
+        updates.append("description = ?")
+        params.append(job_data["description"])
+
+    params.append(existing_id)
+    cursor.execute(f"UPDATE jobs_seen SET {', '.join(updates)} WHERE id = ?;", params)
+
+
 def save_job_opportunity(job_data: Dict[str, Any]) -> Tuple[int, bool]:
     """
     Saves a new job opportunity if unseen across all duplicate keys.
+    If seen from another platform, merges sources/metadata into the original vacancy.
     Returns (job_id, is_new).
     """
     job_uid = job_data["job_uid"]
@@ -563,7 +648,15 @@ def save_job_opportunity(job_data: Dict[str, Any]) -> Tuple[int, bool]:
             original_url=str(job_data.get("original_url") or ""),
         )
         if existing_id is not None:
+            _merge_duplicate_job_record(cursor, existing_id, job_data, now)
+            conn.commit()
             return existing_id, False
+
+        first_posted = (job_data.get("first_posted_at") or job_data.get("posted_date") or "").strip()
+        src = (job_data.get("source") or "").strip()
+        merged_sources = [src] if src else []
+        v_status = job_data.get("vacancy_status", "UNDER_VERIFICATION")
+        last_verified = float(job_data.get("last_verified_at") or now)
 
         cursor.execute("""
             INSERT INTO jobs_seen (
@@ -571,8 +664,12 @@ def save_job_opportunity(job_data: Dict[str, Any]) -> Tuple[int, bool]:
                 experience_req, match_score, matched_skills, missing_skills, required_skills,
                 training_notes, apply_url, original_url, source, posted_date, poster_url,
                 description, draft_subject, draft_body, notified_telegram, notified_email,
-                status, discovered_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                status, discovered_at, updated_at, first_posted_at, last_verified_at,
+                last_status_change_at, vacancy_status, application_deadline, closure_evidence,
+                verification_attempts, last_http_status, status_confidence,
+                is_accepting_applications, last_notified_status, status_change_notified_at,
+                merged_sources
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """, (
             job_uid,
             str(job_data.get("platform_job_id") or ""),
@@ -590,8 +687,8 @@ def save_job_opportunity(job_data: Dict[str, Any]) -> Tuple[int, bool]:
             job_data.get("training_notes", ""),
             (job_data.get("apply_url") or "").strip(),
             (job_data.get("original_url") or job_data.get("apply_url") or "").strip(),
-            job_data.get("source", ""),
-            job_data.get("posted_date", ""),
+            src,
+            first_posted,
             job_data.get("poster_url", ""),
             job_data.get("description", ""),
             job_data.get("draft_subject", ""),
@@ -601,9 +698,36 @@ def save_job_opportunity(job_data: Dict[str, Any]) -> Tuple[int, bool]:
             job_data.get("status", "new"),
             now,
             now,
+            first_posted,
+            last_verified,
+            now,
+            v_status,
+            job_data.get("application_deadline", ""),
+            job_data.get("closure_evidence", ""),
+            int(job_data.get("verification_attempts", 1)),
+            int(job_data.get("last_http_status", 0)),
+            float(job_data.get("status_confidence", 0.0)),
+            int(bool(job_data.get("is_accepting_applications", False))),
+            job_data.get("last_notified_status", ""),
+            float(job_data.get("status_change_notified_at", 0)),
+            json.dumps(merged_sources, ensure_ascii=False),
+        ))
+        new_id = int(cursor.lastrowid)
+        cursor.execute("""
+            INSERT INTO vacancy_status_history (
+                job_id, previous_status, new_status, http_status, confidence, evidence, verified_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?);
+        """, (
+            new_id,
+            "DISCOVERED",
+            v_status,
+            int(job_data.get("last_http_status", 0)),
+            float(job_data.get("status_confidence", 0.0)),
+            job_data.get("closure_evidence", ""),
+            last_verified,
         ))
         conn.commit()
-        return int(cursor.lastrowid), True
+        return new_id, True
     except Exception as e:
         logger.error(f"Error saving job opportunity '{job_data.get('title')}': {e}")
         return 0, False
@@ -613,11 +737,21 @@ def save_job_opportunity(job_data: Dict[str, Any]) -> Tuple[int, bool]:
 
 def _deserialize_job_row(row: sqlite3.Row) -> Dict[str, Any]:
     d = dict(row)
-    for field in ("matched_skills", "missing_skills", "required_skills"):
+    for field in ("matched_skills", "missing_skills", "required_skills", "merged_sources"):
         try:
             d[field] = json.loads(d.get(field) or "[]")
         except Exception:
             d[field] = []
+    # Explicit lifecycle field aliases per specification
+    d["job_id"] = d.get("platform_job_id") or str(d.get("id", ""))
+    d["company_name"] = d.get("company", "")
+    d["job_title"] = d.get("title", "")
+    d["original_source"] = d.get("source", "")
+    d["original_job_url"] = d.get("original_url") or d.get("apply_url", "")
+    d["official_application_url"] = d.get("apply_url", "")
+    d["first_discovered_at"] = d.get("discovered_at", 0)
+    d["first_posted_at"] = d.get("first_posted_at") or d.get("posted_date", "")
+    d["is_accepting_applications"] = bool(d.get("is_accepting_applications", 0))
     return d
 
 
@@ -636,24 +770,30 @@ def get_job_by_id(job_id: int) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
-def get_recent_jobs(track: Optional[str] = None, limit: int = 10) -> List[Dict[str, Any]]:
-    """Returns most recent discovered jobs, optionally filtered by track ('full_stack' or 'ai_ml')."""
+def get_recent_jobs(track: Optional[str] = None, limit: int = 10, open_only: bool = False) -> List[Dict[str, Any]]:
+    """Returns most recent discovered jobs, prioritizing OPEN and newly posted roles."""
     conn = get_connection()
     try:
         cursor = conn.cursor()
+        clauses = []
+        params: List[Any] = []
         if track:
-            cursor.execute("""
-                SELECT * FROM jobs_seen
-                WHERE track = ?
-                ORDER BY match_score DESC, discovered_at DESC
-                LIMIT ?;
-            """, (track, limit))
-        else:
-            cursor.execute("""
-                SELECT * FROM jobs_seen
-                ORDER BY discovered_at DESC, match_score DESC
-                LIMIT ?;
-            """, (limit,))
+            clauses.append("track = ?")
+            params.append(track)
+        if open_only:
+            clauses.append("vacancy_status = 'OPEN' AND is_accepting_applications = 1")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        cursor.execute(f"""
+            SELECT * FROM jobs_seen
+            {where_sql}
+            ORDER BY
+                CASE vacancy_status WHEN 'OPEN' THEN 0 WHEN 'UNDER_VERIFICATION' THEN 1 ELSE 2 END,
+                first_posted_at DESC,
+                discovered_at DESC,
+                match_score DESC
+            LIMIT ?;
+        """, params)
         return [_deserialize_job_row(r) for r in cursor.fetchall()]
     except Exception as e:
         logger.error(f"Error listing jobs: {e}")
@@ -663,20 +803,170 @@ def get_recent_jobs(track: Optional[str] = None, limit: int = 10) -> List[Dict[s
 
 
 def get_pending_telegram_jobs(limit: int = 15) -> List[Dict[str, Any]]:
-    """Returns matched jobs that were saved while no Telegram subscriber was registered yet."""
+    """Returns verified OPEN jobs saved while no Telegram subscriber was registered yet."""
     conn = get_connection()
     try:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT * FROM jobs_seen
-            WHERE notified_telegram = 0 AND status = 'new'
-            ORDER BY match_score DESC, discovered_at DESC
+            WHERE notified_telegram = 0
+              AND status = 'new'
+              AND vacancy_status = 'OPEN'
+              AND is_accepting_applications = 1
+            ORDER BY first_posted_at DESC, match_score DESC, discovered_at DESC
             LIMIT ?;
         """, (limit,))
         return [_deserialize_job_row(r) for r in cursor.fetchall()]
     except Exception as e:
         logger.error(f"Error listing pending Telegram jobs: {e}")
         return []
+    finally:
+        conn.close()
+
+
+def get_jobs_for_reverification(
+    active_age_seconds: int = 900,
+    closed_age_seconds: int = 21600,
+    limit: int = 35,
+) -> List[Dict[str, Any]]:
+    """
+    Returns jobs due for reverification:
+    - Active / uncertain jobs not verified within active_age_seconds.
+    - Previously notified CLOSED/FILLED/EXPIRED jobs not rechecked within closed_age_seconds (to detect reopenings).
+    """
+    now = time.time()
+    active_cutoff = now - active_age_seconds
+    closed_cutoff = now - closed_age_seconds
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM jobs_seen
+            WHERE (
+                vacancy_status IN ('OPEN', 'UNDER_VERIFICATION', 'UNKNOWN', 'APPLICATIONS_PAUSED', 'ON_HOLD')
+                AND last_verified_at <= ?
+            ) OR (
+                vacancy_status IN ('CLOSED', 'EXPIRED', 'FILLED')
+                AND (notified_telegram = 1 OR notified_email = 1)
+                AND last_verified_at <= ?
+            )
+            ORDER BY
+                CASE WHEN vacancy_status IN ('OPEN', 'UNDER_VERIFICATION', 'UNKNOWN') THEN 0 ELSE 1 END,
+                last_verified_at ASC
+            LIMIT ?;
+        """, (active_cutoff, closed_cutoff, limit))
+        return [_deserialize_job_row(r) for r in cursor.fetchall()]
+    except Exception as e:
+        logger.error(f"Error fetching jobs for reverification: {e}")
+        return []
+    finally:
+        conn.close()
+
+
+def update_vacancy_verification(
+    job_id: int,
+    new_status: str,
+    is_accepting_applications: bool,
+    http_status: int,
+    confidence: float,
+    evidence: str,
+    application_deadline: str = "",
+    verified_at: Optional[float] = None,
+) -> Tuple[str, str]:
+    """
+    Updates a job's verification metadata and appends a vacancy_status_history row
+    whenever status transitions. Returns (previous_status, new_status).
+    """
+    now = verified_at or time.time()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT vacancy_status, verification_attempts, application_deadline FROM jobs_seen WHERE id = ? LIMIT 1;", (job_id,))
+        row = cursor.fetchone()
+        if not row:
+            return "", new_status
+
+        prev_status = row["vacancy_status"] or "UNDER_VERIFICATION"
+        attempts = int(row["verification_attempts"] or 0) + 1
+        deadline_val = application_deadline or (row["application_deadline"] or "")
+        status_changed = (new_status != prev_status)
+
+        if status_changed:
+            cursor.execute("""
+                UPDATE jobs_seen SET
+                    vacancy_status = ?,
+                    is_accepting_applications = ?,
+                    last_verified_at = ?,
+                    last_status_change_at = ?,
+                    verification_attempts = ?,
+                    last_http_status = ?,
+                    status_confidence = ?,
+                    closure_evidence = ?,
+                    application_deadline = ?,
+                    updated_at = ?
+                WHERE id = ?;
+            """, (
+                new_status, int(bool(is_accepting_applications)), now, now,
+                attempts, int(http_status), float(confidence), evidence,
+                deadline_val, now, job_id,
+            ))
+            cursor.execute("""
+                INSERT INTO vacancy_status_history (
+                    job_id, previous_status, new_status, http_status, confidence, evidence, verified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+            """, (job_id, prev_status, new_status, int(http_status), float(confidence), evidence, now))
+        else:
+            cursor.execute("""
+                UPDATE jobs_seen SET
+                    is_accepting_applications = ?,
+                    last_verified_at = ?,
+                    verification_attempts = ?,
+                    last_http_status = ?,
+                    status_confidence = ?,
+                    closure_evidence = ?,
+                    application_deadline = ?,
+                    updated_at = ?
+                WHERE id = ?;
+            """, (
+                int(bool(is_accepting_applications)), now, attempts,
+                int(http_status), float(confidence), evidence, deadline_val, now, job_id,
+            ))
+
+        conn.commit()
+        return prev_status, new_status
+    except Exception as e:
+        logger.error(f"Error updating vacancy verification for job {job_id}: {e}")
+        return "", new_status
+    finally:
+        conn.close()
+
+
+def mark_status_change_notified(job_id: int, notified_status_key: str):
+    """Records the last status transition notified so closure/reopen alerts are sent once."""
+    now = time.time()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE jobs_seen SET last_notified_status = ?, status_change_notified_at = ?, updated_at = ? WHERE id = ?;",
+            (notified_status_key, now, now, job_id),
+        )
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Error recording status change notification for job {job_id}: {e}")
+    finally:
+        conn.close()
+
+
+def get_vacancy_status_counts() -> Dict[str, int]:
+    """Returns count breakdown by vacancy_status."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT vacancy_status, COUNT(*) AS cnt FROM jobs_seen GROUP BY vacancy_status;")
+        return {r["vacancy_status"]: int(r["cnt"]) for r in cursor.fetchall()}
+    except Exception:
+        return {}
     finally:
         conn.close()
 

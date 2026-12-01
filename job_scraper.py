@@ -99,7 +99,7 @@ SENIOR_TITLE_EXCLUSIONS = (
     "head of", "architect", "engineering manager", "tech lead", "lead engineer",
     "team lead", "senior "
 )
-SENIOR_WORD_REGEX = re.compile(r"\b(vp|sr|iii|iv)\b", re.IGNORECASE)
+SENIOR_WORD_REGEX = re.compile(r"\b(vp|sr|iii|iv|staff)\b", re.IGNORECASE)
 
 
 def _is_senior_title(title_low: str) -> bool:

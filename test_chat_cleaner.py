@@ -16,6 +16,7 @@ import gc
 class TestChatCleaner(unittest.TestCase):
     def setUp(self):
         gc.collect()
+        config.DB_FILE = TEST_DB
         if TEST_DB.exists():
             try:
                 TEST_DB.unlink()

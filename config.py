@@ -61,6 +61,9 @@ JOB_SCAN_INTERVAL_SECONDS = int(os.getenv("JOB_SCAN_INTERVAL_SECONDS", "1200")) 
 JOB_VERIFY_LINKS = os.getenv("JOB_VERIFY_LINKS", "true").lower() in ("1", "true", "yes")
 JOB_RETRY_ATTEMPTS = int(os.getenv("JOB_RETRY_ATTEMPTS", "2"))
 JOB_MAX_NOTIFY_PER_SCAN = int(os.getenv("JOB_MAX_NOTIFY_PER_SCAN", "15"))
+VACANCY_REVERIFY_AGE_SECONDS = int(os.getenv("VACANCY_REVERIFY_AGE_SECONDS", "900"))
+VACANCY_CLOSED_RECHECK_SECONDS = int(os.getenv("VACANCY_CLOSED_RECHECK_SECONDS", "21600"))
+VACANCY_MAX_REVERIFY_PER_CYCLE = int(os.getenv("VACANCY_MAX_REVERIFY_PER_CYCLE", "35"))
 JOB_TARGET_LOCATIONS = ["Ahmedabad", "Gandhinagar", "Remote", "Hybrid"]
 
 def get_subscribers() -> set:

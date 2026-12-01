@@ -5,6 +5,7 @@ import asyncio
 import datetime
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Optional
@@ -35,6 +36,7 @@ import resume_manager
 import job_scraper
 import job_engine
 import email_notifier
+import vacancy_verifier
 
 # Setup Logging
 logging.basicConfig(
@@ -225,6 +227,124 @@ async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg_target.reply_text(rules_text, parse_mode=ParseMode.HTML)
 
 
+async def reverify_active_vacancies(
+    app: Application,
+    notify_telegram: bool = True,
+    notify_email: bool = True,
+) -> dict:
+    """
+    Re-verifies previously discovered active/uncertain vacancies (and periodically rechecks
+    closed ones for reopenings). Notifies Meet once on important status transitions
+    (OPEN -> CLOSED/FILLED/EXPIRED, or CLOSED -> OPEN reopened). Never repeats for OPEN.
+    """
+    summary = {
+        "checked": 0,
+        "still_open": 0,
+        "closed_transitions": 0,
+        "reopened_transitions": 0,
+        "uncertain": 0,
+    }
+    due_jobs = chat_cleaner.get_jobs_for_reverification(
+        active_age_seconds=config.VACANCY_REVERIFY_AGE_SECONDS,
+        closed_age_seconds=config.VACANCY_CLOSED_RECHECK_SECONDS,
+        limit=config.VACANCY_MAX_REVERIFY_PER_CYCLE,
+    )
+    if not due_jobs:
+        return summary
+
+    def _verify_one(rec):
+        return rec, vacancy_verifier.verify_vacancy_status(rec)
+
+    def _run_batch():
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            return list(pool.map(_verify_one, due_jobs))
+
+    results = await asyncio.to_thread(_run_batch)
+
+    for rec, vres in results:
+        summary["checked"] += 1
+        job_id = rec["id"]
+        prev_status, new_status = chat_cleaner.update_vacancy_verification(
+            job_id=job_id,
+            new_status=vres.vacancy_status,
+            is_accepting_applications=vres.is_accepting_applications,
+            http_status=vres.http_status,
+            confidence=vres.confidence,
+            evidence=vres.evidence,
+            application_deadline=vres.application_deadline,
+            verified_at=vres.verified_at,
+        )
+        updated_rec = chat_cleaner.get_job_by_id(job_id) or rec
+
+        if new_status == vacancy_verifier.STATUS_OPEN:
+            summary["still_open"] += 1
+        elif new_status in (vacancy_verifier.STATUS_UNKNOWN, vacancy_verifier.STATUS_UNDER_VERIFICATION):
+            summary["uncertain"] += 1
+
+        was_notified_active = bool(rec.get("notified_telegram") or rec.get("notified_email"))
+        last_notified_change = rec.get("last_notified_status") or ""
+
+        # Case 1: Previously active/notified vacancy is now CLOSED / FILLED / EXPIRED
+        if (
+            prev_status != new_status
+            and new_status in vacancy_verifier.CLOSED_LIKE_STATUSES
+            and (prev_status == vacancy_verifier.STATUS_OPEN or was_notified_active)
+        ):
+            summary["closed_transitions"] += 1
+            if last_notified_change != new_status:
+                sent_any = False
+                if notify_telegram:
+                    msg_html = job_engine.format_telegram_status_update(updated_rec, prev_status, new_status)
+                    tg_cnt = await broadcast_message(app, msg_html)
+                    if tg_cnt > 0:
+                        sent_any = True
+                if notify_email:
+                    ok, _ = await asyncio.to_thread(
+                        email_notifier.send_vacancy_status_change_email,
+                        updated_rec,
+                        prev_status,
+                        new_status,
+                        config.NOTIFICATION_EMAIL,
+                    )
+                    if ok:
+                        sent_any = True
+                if sent_any or (not notify_telegram and not notify_email):
+                    chat_cleaner.mark_status_change_notified(job_id, new_status)
+
+        # Case 2: Previously CLOSED / FILLED / EXPIRED vacancy reopened and verified OPEN
+        elif (
+            prev_status in vacancy_verifier.CLOSED_LIKE_STATUSES
+            and new_status == vacancy_verifier.STATUS_OPEN
+            and vres.is_accepting_applications
+        ):
+            summary["reopened_transitions"] += 1
+            if last_notified_change != "REOPENED_OPEN":
+                sent_any = False
+                if notify_telegram:
+                    reopen_msg = job_engine.format_telegram_reopened_alert(updated_rec)
+                    tg_cnt = await broadcast_message(
+                        app,
+                        reopen_msg,
+                        reply_markup=get_job_action_keyboard(job_id, updated_rec.get("apply_url", "")),
+                    )
+                    if tg_cnt > 0:
+                        sent_any = True
+                if notify_email:
+                    ok, _ = await asyncio.to_thread(
+                        email_notifier.send_vacancy_status_change_email,
+                        updated_rec,
+                        prev_status,
+                        new_status,
+                        config.NOTIFICATION_EMAIL,
+                    )
+                    if ok:
+                        sent_any = True
+                if sent_any or (not notify_telegram and not notify_email):
+                    chat_cleaner.mark_status_change_notified(job_id, "REOPENED_OPEN")
+
+    return summary
+
+
 async def execute_job_hunter_scan(
     app: Application,
     trigger_mode: str = "auto",
@@ -232,12 +352,12 @@ async def execute_job_hunter_scan(
     notify_email: bool = True,
 ) -> dict:
     """
-    Runs a non-overlapping dual-track job scan (Category A Full Stack + Category B AI/ML):
-    - Loads candidate profile from assets/Meet_Resume.pdf (or updated private upload).
-    - Scans all verified recruitment sources.
-    - Deduplicates persistently in SQLite (platform_job_id, company, title, URL).
-    - If NO new matching jobs are found: sends NOTHING (silent).
-    - If NEW matching jobs are found: automatically notifies Telegram & panchalmeet548@gmail.com.
+    Runs a non-overlapping dual-track job scan & ongoing vacancy lifecycle monitor:
+    1. Re-verifies existing active/uncertain vacancies (and checks closed jobs for reopenings).
+    2. Scans connected sources for newly published opportunities.
+    3. Merges cross-platform duplicates into the original vacancy.
+    4. Mandatory pre-notification verification before marking any new job OPEN.
+    5. Sends notifications ONLY for verified OPEN jobs accepting applications; silent if 0 new OPEN matches.
     """
     lock = _get_scan_lock()
     if lock.locked():
@@ -254,30 +374,46 @@ async def execute_job_hunter_scan(
             "trigger_mode": trigger_mode,
             "total_scraped": 0,
             "new_saved": 0,
+            "new_open": 0,
+            "new_closed_skipped": 0,
+            "new_uncertain": 0,
             "new_full_stack": 0,
             "new_ai_ml": 0,
             "telegram_sent": 0,
             "email_sent": False,
             "email_status": "",
+            "reverify": {},
             "source_report": {},
             "sources_ok": 0,
             "sources_failed": 0,
         }
 
         try:
+            # Step A: Re-verify previously discovered vacancies
+            stats["reverify"] = await reverify_active_vacancies(
+                app,
+                notify_telegram=notify_telegram,
+                notify_email=notify_email,
+            )
+
+            # Step B: Discover new listings from connected sources
             profile = await asyncio.to_thread(resume_manager.get_candidate_profile)
             listings, source_report = await asyncio.to_thread(
                 job_scraper.fetch_all_jobs_with_report,
                 enrich_internshala=True,
+                verify_links=False,  # Mandatory deep vacancy_verifier runs below
             )
             stats["total_scraped"] = len(listings)
             stats["source_report"] = source_report
             stats["sources_ok"] = sum(1 for v in source_report.values() if v.get("status") == "ok")
             stats["sources_failed"] = sum(1 for v in source_report.values() if v.get("status") != "ok")
 
-            new_records = []
+            # Merge cross-platform duplicates first and collect genuinely unseen candidates
+            unseen_jobs = []
             for job in listings:
-                if chat_cleaner.is_job_seen(
+                match_info = job_engine.score_job_against_profile(job, profile)
+                subject, body = job_engine.generate_application_draft(job, profile, match_info)
+                is_seen = chat_cleaner.is_job_seen(
                     job.job_uid,
                     platform_job_id=job.platform_job_id,
                     source=job.source,
@@ -285,11 +421,42 @@ async def execute_job_hunter_scan(
                     title=job.title,
                     apply_url=job.apply_url,
                     original_url=job.original_url,
-                ):
+                )
+                if is_seen:
+                    # Merge extra platform source/metadata into the original vacancy
+                    chat_cleaner.save_job_opportunity({
+                        "job_uid": job.job_uid,
+                        "platform_job_id": job.platform_job_id,
+                        "source": job.source,
+                        "company": job.company,
+                        "title": job.title,
+                        "apply_url": job.apply_url,
+                        "original_url": job.original_url or job.apply_url,
+                        "first_posted_at": job.posted_date,
+                        "posted_date": job.posted_date,
+                        "poster_url": job.poster_url,
+                        "description": job.description,
+                    })
                     continue
+                unseen_jobs.append((job, match_info, subject, body))
 
-                match_info = job_engine.score_job_against_profile(job, profile)
-                subject, body = job_engine.generate_application_draft(job, profile, match_info)
+            # Step C: Mandatory pre-notification vacancy verification for all unseen candidates
+            def _verify_unseen(items):
+                def _one(tpl):
+                    jb, mi, sj, bd = tpl
+                    vres = vacancy_verifier.verify_vacancy_status({
+                        "apply_url": jb.apply_url,
+                        "original_url": jb.original_url or jb.apply_url,
+                    })
+                    return jb, mi, sj, bd, vres
+
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    return list(pool.map(_one, items))
+
+            verified_unseen = await asyncio.to_thread(_verify_unseen, unseen_jobs) if unseen_jobs else []
+
+            open_to_notify = []
+            for job, match_info, subject, body, vres in verified_unseen:
                 record_payload = {
                     "job_uid": job.job_uid,
                     "platform_job_id": job.platform_job_id,
@@ -309,34 +476,56 @@ async def execute_job_hunter_scan(
                     "original_url": job.original_url or job.apply_url,
                     "source": job.source,
                     "posted_date": job.posted_date,
+                    "first_posted_at": job.posted_date,
                     "poster_url": job.poster_url,
                     "description": job.description,
                     "draft_subject": subject,
                     "draft_body": body,
+                    "vacancy_status": vres.vacancy_status,
+                    "is_accepting_applications": vres.is_accepting_applications,
+                    "last_http_status": vres.http_status,
+                    "status_confidence": vres.confidence,
+                    "closure_evidence": vres.evidence,
+                    "application_deadline": vres.application_deadline,
+                    "last_verified_at": vres.verified_at,
                 }
                 job_id, is_new = chat_cleaner.save_job_opportunity(record_payload)
                 if is_new and job_id:
                     saved = chat_cleaner.get_job_by_id(job_id)
-                    if saved:
-                        saved["experience_eligibility"] = match_info["experience_eligibility"]
-                        new_records.append(saved)
-                        stats["new_saved"] += 1
+                    if not saved:
+                        continue
+                    saved["experience_eligibility"] = match_info["experience_eligibility"]
+                    stats["new_saved"] += 1
+
+                    # STRICT GATE: Notify ONLY if confirmed OPEN and accepting applications
+                    if vres.vacancy_status == vacancy_verifier.STATUS_OPEN and vres.is_accepting_applications:
+                        open_to_notify.append(saved)
+                        stats["new_open"] += 1
                         if saved["track"] == "ai_ml":
                             stats["new_ai_ml"] += 1
                         else:
                             stats["new_full_stack"] += 1
+                    elif vres.vacancy_status in vacancy_verifier.CLOSED_LIKE_STATUSES:
+                        stats["new_closed_skipped"] += 1
+                    else:
+                        stats["new_uncertain"] += 1
 
-            # SILENT ON EMPTY: If no new matching jobs, send NOTHING to Telegram or Gmail.
-            if not new_records:
-                stats["email_status"] = "No new matching jobs — silent (no notification sent)."
+            # SILENT ON EMPTY: If 0 new verified OPEN jobs, send NOTHING to Telegram or Gmail.
+            notify_batch = []
+            if not open_to_notify:
+                stats["email_status"] = "No new verified OPEN jobs — silent (no notification sent)."
                 logger.info(
-                    f"[{trigger_mode} @ {ist_now}] Scanned {stats['total_scraped']} jobs "
-                    f"({stats['sources_ok']} sources OK, {stats['sources_failed']} failed) | "
-                    f"0 new matches -> Silent."
+                    f"[{trigger_mode} @ {ist_now}] Scanned {stats['total_scraped']} | "
+                    f"Reverified: {stats['reverify'].get('checked', 0)} | "
+                    f"0 new OPEN matches (closed skipped: {stats['new_closed_skipped']}, uncertain: {stats['new_uncertain']}) -> Silent."
                 )
             else:
-                new_records.sort(key=lambda r: r.get("match_score", 0), reverse=True)
-                notify_batch = new_records[: config.JOB_MAX_NOTIFY_PER_SCAN]
+                # Prioritize newly published vacancies, then highest match score
+                open_to_notify.sort(
+                    key=lambda r: (r.get("first_posted_at") or "", r.get("match_score", 0)),
+                    reverse=True,
+                )
+                notify_batch = open_to_notify[: config.JOB_MAX_NOTIFY_PER_SCAN]
 
                 if notify_telegram:
                     for rec in notify_batch:
@@ -361,9 +550,10 @@ async def execute_job_hunter_scan(
                             chat_cleaner.mark_job_notified(rec["id"], email=True)
 
                 logger.info(
-                    f"[{trigger_mode} @ {ist_now}] Scanned {stats['total_scraped']} jobs | "
-                    f"New saved: {stats['new_saved']} (FS: {stats['new_full_stack']}, AI/ML: {stats['new_ai_ml']}) | "
-                    f"TG sent: {stats['telegram_sent']} | Gmail: {stats['email_sent']} ({stats['email_status']})"
+                    f"[{trigger_mode} @ {ist_now}] Scanned {stats['total_scraped']} | "
+                    f"New OPEN: {stats['new_open']} (FS: {stats['new_full_stack']}, AI/ML: {stats['new_ai_ml']}) | "
+                    f"TG sent: {stats['telegram_sent']} | Gmail: {stats['email_sent']} | "
+                    f"Reverified: {stats['reverify'].get('checked', 0)} (closed: {stats['reverify'].get('closed_transitions', 0)})"
                 )
 
             finished_at = time.time()
@@ -375,7 +565,7 @@ async def execute_job_hunter_scan(
                 sources_ok=stats["sources_ok"],
                 sources_failed=stats["sources_failed"],
                 total_found=stats["total_scraped"],
-                new_matched=stats["new_saved"],
+                new_matched=stats["new_open"],
                 telegram_sent=stats["telegram_sent"],
                 email_sent=len(notify_batch) if stats["email_sent"] else 0,
                 notes=stats.get("email_status", ""),
@@ -410,6 +600,8 @@ async def cmd_force_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     db_stats = chat_cleaner.get_job_stats()
+    v_counts = chat_cleaner.get_vacancy_status_counts()
+    rv = stats.get("reverify", {})
     src_lines = []
     for sname, sinfo in stats.get("source_report", {}).items():
         icon = "✅" if sinfo.get("status") == "ok" else "⚠️"
@@ -422,20 +614,44 @@ async def cmd_force_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     summary = (
-        f"💼 <b>DIAGNOSTIC SCAN REPORT ({stats.get('ist_time', '')})</b>\n"
+        f"💼 <b>DIAGNOSTIC SCAN &amp; VERIFICATION REPORT ({stats.get('ist_time', '')})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"• <b>Total Eligible Jobs Found:</b> {stats['total_scraped']}\n"
-        f"• <b>New Matches Saved:</b> {stats['new_saved']} "
+        f"• <b>New Verified OPEN:</b> {stats.get('new_open', 0)} "
         f"(Category A Full Stack: {stats['new_full_stack']} | Category B AI/ML: {stats['new_ai_ml']})\n"
+        f"• <b>Skipped Closed/Expired:</b> {stats.get('new_closed_skipped', 0)} | <b>Uncertain/Retrying:</b> {stats.get('new_uncertain', 0)}\n"
+        f"• <b>Reverified Existing:</b> {rv.get('checked', 0)} checked "
+        f"(Still Open: {rv.get('still_open', 0)} | Closed: {rv.get('closed_transitions', 0)} | Reopened: {rv.get('reopened_transitions', 0)})\n"
         f"• <b>Telegram Sent:</b> {stats['telegram_sent']}\n"
         f"• <b>Gmail Status:</b> {email_line}\n\n"
         f"<b>Source Status:</b>\n" + "\n".join(src_lines) + "\n\n"
-        f"📊 <b>Persistent DB Ledger:</b> {db_stats['total']} seen "
-        f"(Full Stack: {db_stats['full_stack']} | AI/ML: {db_stats['ai_ml']} | Applied: {db_stats['applied']})\n"
-        f"🤖 <i>Automatic scheduler runs every 20 minutes independently of this command.</i>\n"
+        f"📊 <b>Vacancy Lifecycle DB:</b> {db_stats['total']} total | "
+        f"OPEN: {v_counts.get('OPEN', 0)} | CLOSED: {v_counts.get('CLOSED', 0)} | "
+        f"EXPIRED: {v_counts.get('EXPIRED', 0)} | VERIFYING: {v_counts.get('UNDER_VERIFICATION', 0)}\n"
+        f"🤖 <i>Automatic scanner + vacancy verifier runs every 20 minutes independently.</i>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
     await msg_target.reply_text(summary, parse_mode=ParseMode.HTML)
+
+
+async def cmd_verify_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs an immediate vacancy reverification check and displays lifecycle summary."""
+    msg_target = update.message if update.message else update.callback_query.message
+    await msg_target.reply_text("🔎 <i>Re-verifying active and pending job vacancies...</i>", parse_mode=ParseMode.HTML)
+    rv = await reverify_active_vacancies(context.application, notify_telegram=True, notify_email=True)
+    v_counts = chat_cleaner.get_vacancy_status_counts()
+    lines = [f"• <b>{st}:</b> {cnt}" for st, cnt in sorted(v_counts.items())] or ["• No jobs tracked yet."]
+    await msg_target.reply_text(
+        f"🔎 <b>VACANCY VERIFICATION SUMMARY</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Checked This Run:</b> {rv['checked']}\n"
+        f"• <b>Confirmed Still OPEN:</b> {rv['still_open']}\n"
+        f"• <b>Newly Closed/Expired:</b> {rv['closed_transitions']}\n"
+        f"• <b>Reopened:</b> {rv['reopened_transitions']}\n\n"
+        f"<b>Lifecycle Database Breakdown:</b>\n" + "\n".join(lines) + "\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def cmd_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -444,17 +660,17 @@ async def cmd_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _display_job_track(update: Update, context: ContextTypes.DEFAULT_TYPE, track: str, header_title: str, empty_label: str):
-    """Shared helper to display Track 1 (Full Stack) or Track 2 (AI/ML) opportunities."""
+    """Shared helper to display currently OPEN Track 1 (Full Stack) or Track 2 (AI/ML) opportunities."""
     msg_target = update.message if update.message else update.callback_query.message
-    jobs = chat_cleaner.get_recent_jobs(track=track, limit=5)
+    jobs = chat_cleaner.get_recent_jobs(track=track, limit=5, open_only=True)
     if not jobs:
-        await msg_target.reply_text(f"🔄 <i>Fetching {empty_label} opportunities...</i>", parse_mode=ParseMode.HTML)
-        await execute_job_hunter_scan(context.application, notify_telegram=False, notify_email=True)
-        jobs = chat_cleaner.get_recent_jobs(track=track, limit=5)
+        await msg_target.reply_text(f"🔄 <i>Fetching verified OPEN {empty_label} opportunities...</i>", parse_mode=ParseMode.HTML)
+        await execute_job_hunter_scan(context.application, trigger_mode="on_demand_browse", notify_telegram=False, notify_email=True)
+        jobs = chat_cleaner.get_recent_jobs(track=track, limit=5, open_only=True)
 
     if not jobs:
         await msg_target.reply_text(
-            f"ℹ️ No matching {empty_label} roles found right now. Try <code>/jobs</code> later.",
+            f"ℹ️ No currently verified OPEN {empty_label} roles found right now.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -788,12 +1004,13 @@ async def broadcast_job_alert(app: Application, job_rec: dict) -> int:
     return delivered
 
 
-async def broadcast_message(app: Application, message: str, reply_markup: InlineKeyboardMarkup = None):
-    """Broadcasts a notification message to all registered subscribers."""
+async def broadcast_message(app: Application, message: str, reply_markup: InlineKeyboardMarkup = None) -> int:
+    """Broadcasts a notification message to all registered subscribers. Returns delivered count."""
     subscribers = config.get_subscribers()
     if not subscribers:
         logger.warning("No registered subscribers to broadcast to.")
-        return
+        return 0
+    delivered = 0
     for chat_id in subscribers:
         try:
             await app.bot.send_message(
@@ -803,9 +1020,11 @@ async def broadcast_message(app: Application, message: str, reply_markup: Inline
                 reply_markup=reply_markup,
                 disable_web_page_preview=True,
             )
+            delivered += 1
             logger.info(f"Broadcast sent successfully to {chat_id}")
         except Exception as e:
             logger.error(f"Failed to send broadcast to {chat_id}: {e}")
+    return delivered
 
 
 async def job_hunter_watcher_loop(app: Application):
@@ -915,6 +1134,7 @@ def create_bot_app() -> Application:
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("force_scan", cmd_force_scan))
+    app.add_handler(CommandHandler("verify_jobs", cmd_verify_jobs))
     app.add_handler(CommandHandler("jobs", cmd_jobs))
     app.add_handler(CommandHandler("job_scan", cmd_jobs))
     app.add_handler(CommandHandler("fullstack", cmd_fullstack))

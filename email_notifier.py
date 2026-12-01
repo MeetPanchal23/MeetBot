@@ -7,12 +7,14 @@ Never emails recruiters or attaches/exposes the resume automatically.
 """
 
 import html
+import datetime
 import smtplib
 import logging
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import List, Dict, Any, Tuple, Optional
 
+import pytz
 import config
 
 logger = logging.getLogger("EmailNotifier")
@@ -58,7 +60,21 @@ def _render_job_card_html(job: Dict[str, Any], bot_username: str = "") -> str:
     original_url = html.escape(job.get("original_url") or job.get("apply_url", "#"))
     poster_url = (job.get("poster_url") or "").strip()
     source = html.escape(job.get("source", ""))
-    posted_date = html.escape(job.get("posted_date") or "")
+    posted_date = html.escape(job.get("first_posted_at") or job.get("posted_date") or "") or "Not specified"
+    deadline = html.escape(job.get("application_deadline") or "")
+    v_status = html.escape(job.get("vacancy_status") or "OPEN")
+
+    def _fmt_ts(ts_val):
+        try:
+            v = float(ts_val or 0)
+            if v <= 0:
+                return "Just now"
+            return datetime.datetime.fromtimestamp(v, pytz.timezone(config.TIMEZONE)).strftime("%Y-%m-%d %H:%M IST")
+        except Exception:
+            return "N/A"
+
+    discovered_str = html.escape(_fmt_ts(job.get("first_discovered_at") or job.get("discovered_at")))
+    verified_str = html.escape(_fmt_ts(job.get("last_verified_at")))
     draft_subject = html.escape(job.get("draft_subject", ""))
     draft_body = html.escape(job.get("draft_body", ""))
     desc_raw = (job.get("description") or "See official job posting for full description.").strip()
@@ -96,12 +112,20 @@ def _render_job_card_html(job: Dict[str, Any], bot_username: str = "") -> str:
             f'{f" — {training_notes}" if training_notes else ""}</td></tr>'
         )
 
+    deadline_row = (
+        f'<tr><td style="padding:4px 0;color:#475569;"><strong>Application Deadline:</strong></td>'
+        f'<td style="padding:4px 0;color:#0f172a;">{deadline}</td></tr>'
+        if deadline else ""
+    )
+
     posted_row = (
-        f'<tr><td style="padding:4px 0;color:#475569;"><strong>Posted:</strong></td>'
+        f'<tr><td style="padding:4px 0;color:#475569;"><strong>Posted / Source:</strong></td>'
         f'<td style="padding:4px 0;color:#0f172a;">{posted_date} ({source})</td></tr>'
-        if posted_date
-        else f'<tr><td style="padding:4px 0;color:#475569;"><strong>Source:</strong></td>'
-             f'<td style="padding:4px 0;color:#0f172a;">{source}</td></tr>'
+        f'<tr><td style="padding:4px 0;color:#475569;"><strong>First Discovered:</strong></td>'
+        f'<td style="padding:4px 0;color:#0f172a;">{discovered_str}</td></tr>'
+        f'<tr><td style="padding:4px 0;color:#475569;"><strong>Last Verified:</strong></td>'
+        f'<td style="padding:4px 0;color:#0f172a;">{verified_str} (Status: <strong>{v_status}</strong>)</td></tr>'
+        f'{deadline_row}'
     )
 
     return f"""
@@ -216,6 +240,9 @@ def build_job_digest_email(
             f"Experience Requirements: {j.get('experience_eligibility') or j.get('experience_req') or 'See posting'}",
             f"Required Skills: {req_sk}",
             f"Resume Match: {j.get('match_score')}%",
+            f"Vacancy Status: {j.get('vacancy_status') or 'OPEN'}",
+            f"Posted Date: {j.get('first_posted_at') or j.get('posted_date') or 'Not specified'}",
+            f"Application Deadline: {j.get('application_deadline') or 'Not specified'}",
             f"Description Preview: {_short_preview(j.get('description', ''), 240)}",
             f"Original Posting Link: {j.get('original_url') or j.get('apply_url')}",
             f"Official Application Link: {j.get('apply_url')}",
@@ -227,19 +254,8 @@ def build_job_digest_email(
     return subject, html_body, "\n".join(plain_lines)
 
 
-def send_job_notification_email(
-    jobs: List[Dict[str, Any]],
-    recipient_email: Optional[str] = None,
-    bot_username: str = "",
-) -> Tuple[bool, str]:
-    """
-    Sends the job digest email exclusively to Meet's configured Gmail address.
-    Returns (success, status_message).
-    """
-    if not jobs:
-        return False, "No jobs provided to send."
-
-    target_email = (recipient_email or config.NOTIFICATION_EMAIL).strip()
+def _deliver_smtp_mime(subject: str, plain_body: str, html_body: str, target_email: str) -> Tuple[bool, str]:
+    """Shared SMTP sender for job notifications and status change alerts."""
     if not target_email:
         return False, "NOTIFICATION_EMAIL is not configured."
 
@@ -250,8 +266,6 @@ def send_job_notification_email(
         )
         logger.info(msg)
         return False, msg
-
-    subject, html_body, plain_body = build_job_digest_email(jobs, bot_username=bot_username)
 
     mime_msg = MIMEMultipart("alternative")
     mime_msg["Subject"] = subject
@@ -271,8 +285,76 @@ def send_job_notification_email(
                 server.login(config.SMTP_USER, config.SMTP_APP_PASSWORD)
                 server.sendmail(config.SMTP_USER, [target_email], mime_msg.as_string())
 
-        logger.info(f"Sent job notification email ({len(jobs)} jobs) to {target_email}")
+        logger.info(f"Sent email '{subject}' to {target_email}")
         return True, f"Email delivered to {target_email}"
     except Exception as e:
-        logger.error(f"Failed sending job notification email to {target_email}: {e}")
+        logger.error(f"Failed sending email to {target_email}: {e}")
         return False, f"SMTP delivery failed: {e}"
+
+
+def send_job_notification_email(
+    jobs: List[Dict[str, Any]],
+    recipient_email: Optional[str] = None,
+    bot_username: str = "",
+) -> Tuple[bool, str]:
+    """
+    Sends the job digest email exclusively to Meet's configured Gmail address.
+    Returns (success, status_message).
+    """
+    if not jobs:
+        return False, "No jobs provided to send."
+    target_email = (recipient_email or config.NOTIFICATION_EMAIL).strip()
+    subject, html_body, plain_body = build_job_digest_email(jobs, bot_username=bot_username)
+    return _deliver_smtp_mime(subject, plain_body, html_body, target_email)
+
+
+def send_vacancy_status_change_email(
+    job: Dict[str, Any],
+    previous_status: str,
+    current_status: str,
+    recipient_email: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    Sends a concise Gmail alert when a previously notified vacancy closes, fills, expires, or reopens.
+    """
+    target_email = (recipient_email or config.NOTIFICATION_EMAIL).strip()
+    company = job.get("company", "")
+    title = job.get("title", "")
+    evidence = job.get("closure_evidence") or "Verified via official posting"
+    try:
+        verified_str = datetime.datetime.fromtimestamp(
+            float(job.get("last_verified_at") or 0), pytz.timezone(config.TIMEZONE)
+        ).strftime("%Y-%m-%d %H:%M IST")
+    except Exception:
+        verified_str = "Just now"
+
+    is_reopen = (current_status == "OPEN")
+    tag = "VACANCY REOPENED" if is_reopen else "VACANCY CLOSED / UPDATED"
+    subject = f"MeetBot {tag}: {title} at {company} ({previous_status} -> {current_status})"
+
+    plain_body = (
+        f"MEETBOT VACANCY STATUS UPDATE\n"
+        f"Company: {company}\n"
+        f"Position: {title}\n"
+        f"Previous Status: {previous_status}\n"
+        f"Current Status: {current_status}\n"
+        f"Last Verified: {verified_str}\n"
+        f"Evidence: {evidence}\n"
+        f"Link: {job.get('apply_url', '')}\n"
+    )
+    banner_bg = "#ecfdf5" if is_reopen else "#fef2f2"
+    banner_fg = "#065f46" if is_reopen else "#991b1b"
+    html_body = f"""<!DOCTYPE html>
+<html><body style="font-family:Arial,sans-serif;background:#f1f5f9;padding:20px;color:#0f172a;">
+  <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:10px;border:1px solid #e2e8f0;padding:20px;">
+    <div style="padding:10px 14px;border-radius:8px;background:{banner_bg};color:{banner_fg};font-weight:700;margin-bottom:14px;">
+      {html.escape(tag)}: {html.escape(previous_status)} &rarr; {html.escape(current_status)}
+    </div>
+    <p style="margin:4px 0;"><strong>Company:</strong> {html.escape(company)}</p>
+    <p style="margin:4px 0;"><strong>Position:</strong> {html.escape(title)}</p>
+    <p style="margin:4px 0;"><strong>Last Verified:</strong> {html.escape(verified_str)}</p>
+    <p style="margin:4px 0;"><strong>Evidence:</strong> {html.escape(evidence)}</p>
+    <p style="margin:12px 0 0 0;"><a href="{html.escape(job.get('apply_url', '#'))}" style="color:#2563eb;">View Original Posting</a></p>
+  </div>
+</body></html>"""
+    return _deliver_smtp_mime(subject, plain_body, html_body, target_email)

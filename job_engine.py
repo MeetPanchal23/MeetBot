@@ -8,9 +8,11 @@ or misrepresenting software development experience as professional AI/ML experie
 
 import re
 import html
+import datetime
 import logging
 from typing import Dict, Any, List, Tuple
 
+import pytz
 import config
 from job_scraper import JobListing
 
@@ -220,14 +222,30 @@ def generate_application_draft(
     return subject, body
 
 
+def _fmt_ist(ts: Any) -> str:
+    """Formats a UNIX timestamp into readable IST date/time."""
+    try:
+        val = float(ts)
+        if val <= 0:
+            return "Just now"
+        tz = pytz.timezone(config.TIMEZONE)
+        return datetime.datetime.fromtimestamp(val, tz).strftime("%Y-%m-%d %H:%M IST")
+    except Exception:
+        return "N/A"
+
+
 def format_telegram_job_alert(job_record: Dict[str, Any]) -> str:
-    """Formats a concise Telegram job notification matching MeetBot's exact layout."""
+    """Formats a concise Telegram job notification including lifecycle & freshness dates."""
     track = job_record.get("track", "full_stack")
     track_tag = "Category B — AI / ML (Entry-Level / Intern)" if track == "ai_ml" else "Category A — Full Stack / Software Dev"
     req_list = job_record.get("required_skills") or job_record.get("matched_skills") or []
     skills_bullets = "\n".join(f"• {html.escape(s)}" for s in req_list[:6]) or "• Software Development"
-    posted = (job_record.get("posted_date") or "").strip()
-    posted_line = f"<b>Posted:</b> {html.escape(posted)}\n" if posted else ""
+    posted = (job_record.get("first_posted_at") or job_record.get("posted_date") or "").strip() or "Not specified"
+    discovered = _fmt_ist(job_record.get("first_discovered_at") or job_record.get("discovered_at"))
+    verified = _fmt_ist(job_record.get("last_verified_at"))
+    deadline = (job_record.get("application_deadline") or "").strip()
+    v_status = job_record.get("vacancy_status", "OPEN")
+    deadline_line = f"<b>Deadline:</b> {html.escape(deadline)}\n" if deadline else ""
     apply_url = html.escape(job_record.get("apply_url", ""))
 
     extra_ai = ""
@@ -244,27 +262,68 @@ def format_telegram_job_alert(job_record: Dict[str, Any]) -> str:
         f"<b>Work Mode:</b> {html.escape(job_record.get('work_mode', ''))}\n"
         f"<b>Salary:</b> {html.escape(job_record.get('salary') or 'Not disclosed')}\n"
         f"<b>Experience:</b> {html.escape(job_record.get('experience_eligibility') or job_record.get('experience_req') or 'See posting')}\n"
-        f"<b>Resume Match:</b> <b>{job_record.get('match_score', 0)}%</b>\n\n"
+        f"<b>Resume Match:</b> <b>{job_record.get('match_score', 0)}%</b>\n"
+        f"<b>Vacancy Status:</b> ✅ <b>{html.escape(v_status)}</b>\n\n"
         f"<b>Required Skills:</b>\n{skills_bullets}\n\n"
         f"{extra_ai}"
         f"<b>Source:</b> {html.escape(job_record.get('source', ''))}\n"
-        f"{posted_line}"
+        f"<b>Posted:</b> {html.escape(posted)}\n"
+        f"<b>First Discovered:</b> {html.escape(discovered)}\n"
+        f"<b>Last Verified:</b> {html.escape(verified)}\n"
+        f"{deadline_line}"
         f"<b>Application Link:</b> {apply_url}"
     )
 
 
+def format_telegram_status_update(job_record: Dict[str, Any], previous_status: str, current_status: str) -> str:
+    """Formats Telegram notification when a previously sent vacancy closes/fills/expires."""
+    verified_str = _fmt_ist(job_record.get("last_verified_at"))
+    evidence = (job_record.get("closure_evidence") or "").strip()
+    evidence_line = f"\n<b>Evidence:</b> <i>{html.escape(evidence)}</i>" if evidence else ""
+    return (
+        f"⚠️ <b>VACANCY STATUS UPDATE</b>\n\n"
+        f"<b>Company:</b> {html.escape(job_record.get('company', ''))}\n"
+        f"<b>Position:</b> {html.escape(job_record.get('title', ''))}\n"
+        f"<b>Previous Status:</b> {html.escape(previous_status)}\n"
+        f"<b>Current Status:</b> <b>{html.escape(current_status)}</b>\n"
+        f"<b>Last Verified:</b> {html.escape(verified_str)}\n\n"
+        f"This opportunity is no longer accepting applications.{evidence_line}"
+    )
+
+
+def format_telegram_reopened_alert(job_record: Dict[str, Any]) -> str:
+    """Formats Telegram notification when a previously closed vacancy reopens."""
+    verified_str = _fmt_ist(job_record.get("last_verified_at"))
+    return (
+        f"🔄 <b>VACANCY REOPENED &amp; VERIFIED OPEN!</b>\n\n"
+        f"<b>Company:</b> {html.escape(job_record.get('company', ''))}\n"
+        f"<b>Position:</b> {html.escape(job_record.get('title', ''))}\n"
+        f"<b>Location:</b> {html.escape(job_record.get('location', ''))} ({html.escape(job_record.get('work_mode', ''))})\n"
+        f"<b>Resume Match:</b> <b>{job_record.get('match_score', 0)}%</b>\n"
+        f"<b>Last Verified:</b> {html.escape(verified_str)}\n"
+        f"<b>Application Link:</b> {html.escape(job_record.get('apply_url', ''))}"
+    )
+
+
 def format_telegram_job_detail(job_record: Dict[str, Any]) -> str:
-    """Formats complete job description, skill audit, and full personalized email draft in private Telegram."""
+    """Formats complete job description, lifecycle audit, and full personalized email draft in private Telegram."""
     track = job_record.get("track", "full_stack")
-    track_label = "Track 2 — AI / ML (Entry-Level / Internship)" if track == "ai_ml" else "Track 1 — Full Stack / Software Dev"
+    track_label = "Category B — AI / ML (Entry-Level / Internship)" if track == "ai_ml" else "Category A — Full Stack / Software Dev"
     matched = ", ".join(job_record.get("matched_skills", [])) or "N/A"
     missing = ", ".join(job_record.get("missing_skills", [])) or "None identified"
+    posted = (job_record.get("first_posted_at") or job_record.get("posted_date") or "").strip() or "Not specified"
+    discovered = _fmt_ist(job_record.get("first_discovered_at") or job_record.get("discovered_at"))
+    verified = _fmt_ist(job_record.get("last_verified_at"))
+    deadline = (job_record.get("application_deadline") or "").strip() or "Not specified"
+    v_status = job_record.get("vacancy_status", "UNKNOWN")
+    evidence = (job_record.get("closure_evidence") or "").strip() or "N/A"
+    merged_sources = ", ".join(job_record.get("merged_sources") or []) or job_record.get("source", "")
     desc = (job_record.get("description") or "No extended description extracted from source.").strip()
     if len(desc) > 900:
         desc = desc[:897] + "..."
 
     return (
-        f"📋 <b>JOB DETAILS & FULL DRAFT (#{job_record.get('id', '')})</b>\n"
+        f"📋 <b>JOB DETAILS &amp; FULL DRAFT (#{job_record.get('id', '')})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🏷️ <b>Track:</b> {track_label}\n"
         f"🏢 <b>Company:</b> {html.escape(job_record.get('company', ''))}\n"
@@ -273,6 +332,11 @@ def format_telegram_job_detail(job_record: Dict[str, Any]) -> str:
         f"💰 <b>Salary / Stipend:</b> {html.escape(job_record.get('salary', 'Not disclosed'))}\n"
         f"🪪 <b>Eligibility:</b> {html.escape(job_record.get('experience_req', 'Not specified'))}\n"
         f"📊 <b>Resume Match:</b> <b>{job_record.get('match_score', 0)}%</b>\n"
+        f"📌 <b>Vacancy Status:</b> <b>{html.escape(v_status)}</b>\n"
+        f"🔎 <b>Verification Evidence:</b> {html.escape(evidence)}\n"
+        f"📅 <b>Posted:</b> {html.escape(posted)} | <b>Deadline:</b> {html.escape(deadline)}\n"
+        f"🕒 <b>Discovered:</b> {html.escape(discovered)} | <b>Verified:</b> {html.escape(verified)}\n"
+        f"🌐 <b>Sources:</b> {html.escape(merged_sources)}\n"
         f"✅ <b>Matched Skills:</b> {html.escape(matched)}\n"
         f"📚 <b>Additional / Required Skills:</b> {html.escape(missing)}\n"
         f"🎓 <b>Notes:</b> {html.escape(job_record.get('training_notes', ''))}\n"
