@@ -1,8 +1,8 @@
 @echo off
-title MeetBot - IPO Intelligence Agent
+title MeetBot - Personal Job Hunter
 cd /d "%~dp0"
 echo ========================================================
-echo   Starting MeetBot (Godfather IPO Intelligence Agent)
+echo   Starting MeetBot (Personal Job Hunter Agent)
 echo ========================================================
 echo.
 python main.py

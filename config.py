@@ -13,17 +13,6 @@ ADMIN_USER_ID = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("ADMIN_USER
 # Target User Profile
 TARGET_USER = os.getenv("TARGET_USER", "Meet Panchal")
 
-# Capital & Retail Lot Budget Constraints (Strictly 1 Mainline Retail Lot)
-BUDGET_MIN = 14000
-BUDGET_MAX = 16000
-
-# The Godfather Decision Matrix Criteria
-MIN_GMP_PERCENT = 25.0        # GMP must be >= 25% for Green Light
-AVOID_GMP_PERCENT = 20.0      # GMP < 20% is immediate Avoid/High Risk
-MIN_QIB_SUBSCRIPTION = 25.0   # Day 3 QIB must be >= 25x
-RETAIL_TRAP_RETAIL = 10.0     # Retail > 10x
-RETAIL_TRAP_QIB = 5.0         # QIB < 5x (Retail trap condition)
-
 # Timezone & Schedule Settings
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
 

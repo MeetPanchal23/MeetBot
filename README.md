@@ -1,52 +1,44 @@
-# 👑 GODFATHER — Dedicated AI IPO Intelligence & Execution Agent
+# 💼 MEETBOT — Personal Job Hunter Agent
 
-> **Exclusive Agent for Meet Panchal**  
-> Capital Discipline | Mathematically Favored Allotments | Zero Speculation
-
----
-
-## 🎯 Strategic Objective
-Protect Meet Panchal's capital (budget strictly capped at **₹14,000 to ₹16,000** for 1 Mainline Retail Lot) and ensure applications are placed **only** in high-conviction, mathematically favorable IPOs with high listing gains.
+> **Exclusive Career Assistant for Meet Panchal**  
+> Dual-Track Job Discovery | Honest Resume-Based Drafts | Telegram + Gmail Alerts
 
 ---
 
-## 🛡️ The Godfather Protocol & Decision Matrix
+## 🎯 Overview
 
-1. **Budget Constraint:**
-   - Strictly 1 Retail Lot (~₹14,000 to ₹16,000).
-   - Never bid multiple lots under a single PAN (SEBI lottery model yields zero additional probability).
-   - Strictly bid at the **Cut-off Price**.
+MeetBot continuously scans legitimate job and internship boards for opportunities matching Meet Panchal's profile across two strictly separated tracks:
 
-2. **Hard No-Go Filters:**
-   - **GMP Threshold:** Grey Market Premium must be **≥ 25% to 30%**. If GMP < 20%, immediate **AVOID - High Risk**.
-   - **QIB Demand:** Day 3 QIB subscription must be **≥ 25x – 30x+** by 1:30 PM IST.
-   - **Retail Trap Shield:** High Retail (>10x) with Cold QIB (<5x) is immediately flagged as **RETAIL TRAP: Do not apply**.
+1. **Track 1 — Full Stack / Software Development**
+   - Evaluates Meet as a working professional (**Full Stack Developer** at Decent Infoways; previously Moltech Pvt. Ltd. and TechMicra IT Solution).
+   - Targets Full Stack, React.js, Next.js, Python, Django, .NET, C#, Laravel, PHP, Backend, and Software Engineer roles.
+2. **Track 2 — AI / Machine Learning (Entry-Level)**
+   - Evaluates Meet as an entry-level/fresher candidate transitioning into AI/ML.
+   - Includes AI/ML internships, paid internships, fresher hiring, trainee roles, and training-provided programs without rejecting for lack of prior AI/ML work experience.
 
-3. **Strategic Edges:**
-   - **Shareholder Quota Radar:** Early alerts to buy 1 share of a listed parent company (e.g., Tata Motors, Bajaj Finance, NTPC, HDFC Bank) before the record date to unlock dual-quota applications (Shareholder + Retail).
-   - **Bid Timing Window:** Strictly submit bids between **1:00 PM and 3:30 PM IST** on Day 3.
-   - **UPI Mandate Panic Alert:** High-priority reminder at **3:45 PM IST** to approve the UPI mandate before the 4:30 PM technical cutoff.
-   - **Listing Day Strategy:** Pre-open guidance at **9:15 AM** to lock in 100% listing profits or place defensive stop-losses.
-   - **🤖 Automated Background Push Engine (Zero Manual Effort):**
-     * **9:30 AM IST Morning Scan:** Scrapes newly announced/open IPOs, checks GMP trends, applies the Profit-Only Filter (GMP ≥ 25%, ₹14k-₹16k budget), and pushes direct actionable alerts to Meet.
-     * **1:15 PM IST Day 3 Closing Alert:** Evaluates live Day 3 institutional QIB and retail subscriptions against the profit matrix.
-     * **3:45 PM IST Mandate Panic Watchdog:** Reminds Meet to approve the UPI mandate before 4:30 PM IST.
-     * **Zero Spam Policy:** Risky or low-GMP IPOs are silently logged and skipped.
-   - **⏳ 24-Hour Auto-Disappearing Chat:** Bot automatically cleans up chat messages after 24 hours to keep the chat uncluttered. Any message pinned using Telegram's default pin feature is permanently preserved and protected from deletion.
+### 📍 Target Locations
+- **Ahmedabad, Gujarat**
+- **Gandhinagar, Gujarat**
+- **Remote** (India / Worldwide eligible in India)
+- **Hybrid** (India)
 
 ---
 
 ## 📁 System Architecture
 
 ```text
-├── config.py          # User profile, budget cap, filters, auto-delete settings
-├── chat_cleaner.py    # SQLite message tracker & 24h auto-delete scheduler with pin shield
-├── scraper.py         # Live IPOWatch GMP parser, NSE India live bidding API, shareholder radar
-├── engine.py          # The Godfather Decision Matrix & Telegram blueprint generators
-├── bot.py             # Telegram bot handlers, TrackedBot wrapper, interactive buttons
-├── main.py            # Application entry point
-├── test_chat_cleaner.py # Unit test suite for auto-delete and pin protection
-└── .env               # Telegram bot token & credentials
+├── config.py           # Telegram, Gmail SMTP, private resume storage & location settings
+├── resume_manager.py   # PDF/DOCX parser & private persistent resume/profile manager
+├── job_scraper.py      # Multi-source job scraper (Internshala, Remotive, RemoteOK, Arbeitnow)
+├── job_engine.py       # Dual-track resume matcher & personalized application email generator
+├── email_notifier.py   # HTML + plain-text Gmail notification sender (to panchalmeet548@gmail.com)
+├── chat_cleaner.py     # SQLite tracker (jobs_seen, candidate_profiles, 24h auto-delete + pin shield)
+├── bot.py              # Telegram bot commands, resume upload handler & 24/7 job watcher
+├── main.py             # Application entry point
+├── verify_status.py    # Diagnostic health check script
+├── assets/Meet_Resume.pdf # Default candidate resume loaded securely on startup
+├── test_job_hunter.py  # Unit tests for resume parsing, tracks, drafts, dedup & SMTP
+└── test_chat_cleaner.py # Unit tests for 24h auto-delete & pin protection
 ```
 
 ---
@@ -54,10 +46,16 @@ Protect Meet Panchal's capital (budget strictly capped at **₹14,000 to ₹16,0
 ## 🚀 Setup & Launch
 
 1. **Configure Environment:**
-   Ensure [`.env`](file:///.env) contains your Telegram bot token:
+   Copy `.env.example` to `.env` and set your credentials:
    ```env
-   BOT_TOKEN=your_bot_token_here
-   ADMIN_USER_ID=your_telegram_chat_id
+   TELEGRAM_BOT_TOKEN=your_telegram_bot_token_here
+   TELEGRAM_CHAT_ID=your_telegram_chat_id_here
+   NOTIFICATION_EMAIL=panchalmeet548@gmail.com
+   SMTP_HOST=smtp.gmail.com
+   SMTP_PORT=465
+   SMTP_USE_SSL=true
+   SMTP_USER=your_sender_gmail@gmail.com
+   SMTP_APP_PASSWORD=your_16_char_gmail_app_password
    ```
 
 2. **Install Dependencies:**
@@ -65,23 +63,21 @@ Protect Meet Panchal's capital (budget strictly capped at **₹14,000 to ₹16,0
    pip install -r requirements.txt
    ```
 
-3. **Start Godfather:**
+3. **Run MeetBot:**
    ```bash
    python main.py
    ```
 
 ---
 
-## 💬 Bot Commands
+## 💬 Telegram Bot Commands
 
-- `/start` — Register Meet's Telegram chat and open the control panel
-- `/force_scan` — Manually trigger the autonomous 100% Proactive Live Market Watcher audit
-- `/pnl` — Personal P&L Tracker dashboard (realized returns, win rate, monthly breakdown)
-- `/pnl add <IPO> <Amount>` — Log a realized listing profit (e.g., `/pnl add Bajaj Housing 18190`)
-- `/ipos` or `/live` — List active mainline IPOs and quick verdict badges
-- `/gmp` — Live GMP leaderboard sorted by % gain and profit per lot
-- `/ipo <name>` or **any plain message in chat** — Deep On-Demand IPO Audit (Price band, lot size, live GMP, will it make you profit, key risks & red flags, financials & final verdict)
-- `/verdict <ipo>` — Full Godfather Decision Matrix evaluation and action checklist
-- `/radar` — Shareholder Quota radar (parent companies & 1-share action)
-- `/testalert` — Simulate the 4 live automated Godfather alerts
-- `/rules` — Review the zero-effort rules and criteria
+- `/start` — Register chat & open Job Hunter dashboard
+- `/jobs` (or `/job_scan`) — Trigger live dual-track scan (Telegram + Gmail alert)
+- `/fullstack` — Browse top Track 1 (Full Stack / Software Dev) matches
+- `/aiml` — Browse top Track 2 (AI/ML Internships, Freshers & Trainees) matches
+- `/job <id>` — View full job description, required skills & full personalized email draft
+- `/resume` — View your private parsed resume profile (or upload a PDF/DOCX file in chat to replace it)
+- `/email_test` — Send a test notification email to `panchalmeet548@gmail.com`
+- `/rules` — Review matching rules & safety safeguards
+- `/clear` — Instantly clear unpinned chat history (pinned messages stay safe)

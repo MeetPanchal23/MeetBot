@@ -1,6 +1,6 @@
 services:
   - type: worker
-    name: meetbot-ipo-worker
+    name: meetbot-job-hunter
     env: python
     region: oregon
     plan: free
