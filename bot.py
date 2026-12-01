@@ -331,10 +331,11 @@ async def execute_job_hunter_scan(
 
                 if notify_telegram:
                     for rec in notify_batch:
-                        await broadcast_job_alert(app, rec)
-                        chat_cleaner.mark_job_notified(rec["id"], telegram=True)
-                        stats["telegram_sent"] += 1
-                        await asyncio.sleep(0.35)
+                        sent_cnt = await broadcast_job_alert(app, rec)
+                        if sent_cnt > 0:
+                            chat_cleaner.mark_job_notified(rec["id"], telegram=True)
+                            stats["telegram_sent"] += 1
+                            await asyncio.sleep(0.35)
 
                 if notify_email:
                     bot_username = getattr(app.bot, "username", "") or ""
@@ -729,10 +730,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(f"⏭️ Skipped job <code>#{job_id}</code>.", parse_mode=ParseMode.HTML)
 
 
-async def broadcast_job_alert(app: Application, job_rec: dict):
+async def broadcast_job_alert(app: Application, job_rec: dict) -> int:
     """
     Sends a job notification to all registered subscribers.
     Attaches the recruitment poster/logo image when available and caption fits Telegram's 1024-char limit.
+    Returns number of subscribers successfully notified.
     """
     msg_html = job_engine.format_telegram_job_alert(job_rec)
     reply_markup = get_job_action_keyboard(job_rec["id"], job_rec.get("apply_url", ""))
@@ -741,8 +743,9 @@ async def broadcast_job_alert(app: Application, job_rec: dict):
     subscribers = config.get_subscribers()
     if not subscribers:
         logger.warning("No registered subscribers to broadcast job alert to.")
-        return
+        return 0
 
+    delivered = 0
     for chat_id in subscribers:
         sent_photo = False
         if poster_url.startswith(("https://", "http://")) and len(msg_html) <= 1020:
@@ -755,6 +758,7 @@ async def broadcast_job_alert(app: Application, job_rec: dict):
                     reply_markup=reply_markup,
                 )
                 sent_photo = True
+                delivered += 1
                 logger.info(f"Job poster alert sent to {chat_id} (job #{job_rec.get('id')})")
             except Exception as pe:
                 logger.debug(f"Poster send fallback to text for job #{job_rec.get('id')}: {pe}")
@@ -768,9 +772,11 @@ async def broadcast_job_alert(app: Application, job_rec: dict):
                     reply_markup=reply_markup,
                     disable_web_page_preview=True,
                 )
+                delivered += 1
                 logger.info(f"Job alert sent to {chat_id} (job #{job_rec.get('id')})")
             except Exception as e:
                 logger.error(f"Failed to send job alert to {chat_id}: {e}")
+    return delivered
 
 
 async def broadcast_message(app: Application, message: str, reply_markup: InlineKeyboardMarkup = None):
