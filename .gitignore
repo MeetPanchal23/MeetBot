@@ -17,6 +17,9 @@ build/
 *.sqlite3
 chat_history.db
 
+# Private stored resumes (never commit or expose publicly)
+private_resumes/
+
 # Subscribers state file (avoid leaking personal Telegram IDs)
 subscribers.json
 

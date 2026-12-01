@@ -17,4 +17,16 @@ services:
         value: "24"
       - key: DATABASE_PATH
         value: chat_history.db
+      - key: NOTIFICATION_EMAIL
+        value: panchalmeet548@gmail.com
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "465"
+      - key: SMTP_USE_SSL
+        value: "true"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_APP_PASSWORD
+        sync: false
 

@@ -42,6 +42,35 @@ if db_env:
 else:
     DB_FILE = Path(__file__).parent / "chat_history.db"
 
+# =======================================================
+# PERSONAL JOB HUNTER CONFIGURATION
+# =======================================================
+CANDIDATE_NAME = os.getenv("CANDIDATE_NAME", TARGET_USER)
+CANDIDATE_PHONE = os.getenv("CANDIDATE_PHONE", "+91 8160182439")
+CANDIDATE_EMAIL = os.getenv("CANDIDATE_EMAIL", "panchalmeet23450@gmail.com")
+
+# Bot Notification Email Recipient (Meet's configured Gmail)
+NOTIFICATION_EMAIL = os.getenv("NOTIFICATION_EMAIL", "panchalmeet548@gmail.com")
+
+# SMTP Settings for sending email notifications to NOTIFICATION_EMAIL
+SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
+SMTP_USER = os.getenv("SMTP_USER", "")
+SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "")
+SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "true").lower() in ("1", "true", "yes")
+
+# Secure Persistent Resume Storage (never exposed via HTTP)
+DEFAULT_RESUME_ASSET = Path(__file__).parent / "assets" / "Meet_Resume.pdf"
+resume_dir_env = os.environ.get("RESUME_STORAGE_DIR")
+if resume_dir_env:
+    RESUME_STORAGE_DIR = Path(resume_dir_env)
+else:
+    RESUME_STORAGE_DIR = DB_FILE.parent / "private_resumes"
+
+# Job Hunter Schedule & Location Preferences
+JOB_SCAN_INTERVAL_SECONDS = int(os.getenv("JOB_SCAN_INTERVAL_SECONDS", "1800"))
+JOB_TARGET_LOCATIONS = ["Ahmedabad", "Gandhinagar", "Remote", "Hybrid"]
+
 def get_subscribers() -> set:
     """Returns set of chat IDs to receive automated push alerts."""
     subscribers = set()

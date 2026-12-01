@@ -74,7 +74,21 @@ def run_diagnostics():
     print(f"   • Trigger B (Avoid)     : Immediate push on Retail Trap (>10x Retail, <5x QIB) or GMP < 20%")
     print(f"   • Trigger C (Radar)     : Advance 1-share buy notification for parent company quotas")
     print(f"   • Trigger D (Mandate)   : 03:45 PM IST Day 3 urgent UPI mandate approval reminder")
-    print(f"   • Auto-Delete Cleaner   : Every {config.CLEANUP_INTERVAL_SECONDS}s (Deletes unpinned messages older than {config.AUTO_DELETE_HOURS}h)")
+    print("   • Auto-Delete Cleaner   : Every {0}s (Deletes unpinned messages older than {1}h)".format(
+        config.CLEANUP_INTERVAL_SECONDS, config.AUTO_DELETE_HOURS
+    ))
+
+    # 5. Personal Job Hunter & Resume Diagnostics
+    print("\n5. 💼 PERSONAL JOB HUNTER & RESUME PROFILE:")
+    import resume_manager, email_notifier
+    profile = resume_manager.ensure_default_resume_loaded()
+    if profile:
+        print(f"   ✅ Active Resume         : {profile.get('source_filename')} ({len(profile.get('skills', {}).get('all', []))} skills)")
+        print(f"   • Current Role          : {profile.get('current_role')} @ {profile.get('current_company')}")
+    else:
+        print("   ⚠️ No resume found in assets/ or persistent storage.")
+    print(f"   • Target Locations      : {', '.join(config.JOB_TARGET_LOCATIONS)}")
+    print(f"   • Notification Gmail    : {config.NOTIFICATION_EMAIL} (SMTP Configured: {email_notifier.is_email_configured()})")
 
     print("\n" + "=" * 60)
     print(" Ready! Run 'python main.py' to keep Godfather live in the background.")

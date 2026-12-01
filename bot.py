@@ -30,6 +30,10 @@ import scraper
 import engine
 import chat_cleaner
 import ipo_intelligence
+import resume_manager
+import job_scraper
+import job_engine
+import email_notifier
 
 # Setup Logging
 logging.basicConfig(
@@ -113,11 +117,33 @@ def get_decision_keyboard(meets_requirement: bool) -> InlineKeyboardMarkup:
         ]
     return InlineKeyboardMarkup(keyboard)
 
+def get_job_action_keyboard(job_id: int, apply_url: str) -> InlineKeyboardMarkup:
+    """Inline controls for a discovered job opportunity (never auto-applies)."""
+    keyboard = [
+        [
+            InlineKeyboardButton("🔗 Apply / Open Posting", url=apply_url or "https://internshala.com"),
+            InlineKeyboardButton("📄 Full Details & Draft", callback_data=f"job_detail_{job_id}"),
+        ],
+        [
+            InlineKeyboardButton("✅ Approve & Mark Applied", callback_data=f"job_apply_{job_id}"),
+            InlineKeyboardButton("⏭️ Skip", callback_data=f"job_skip_{job_id}"),
+        ],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
 def get_main_keyboard() -> InlineKeyboardMarkup:
     """Standard quick-action buttons for Meet."""
     keyboard = [
         [
-            InlineKeyboardButton("⚡ Force Live Scan", callback_data="cmd_force_scan"),
+            InlineKeyboardButton("💼 Scan Jobs (Dual Track)", callback_data="cmd_jobs"),
+            InlineKeyboardButton("💻 Full Stack Jobs", callback_data="cmd_fullstack"),
+        ],
+        [
+            InlineKeyboardButton("🤖 AI/ML Intern & Fresher", callback_data="cmd_aiml"),
+            InlineKeyboardButton("📄 My Resume Profile", callback_data="cmd_resume"),
+        ],
+        [
+            InlineKeyboardButton("⚡ Force Live Scan (IPO)", callback_data="cmd_force_scan"),
             InlineKeyboardButton("🎩 Secretary Briefing", callback_data="cmd_secretary"),
         ],
         [
@@ -139,23 +165,41 @@ def get_main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(keyboard)
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Welcomes Meet and registers his chat ID for automated push alerts."""
+    """Welcomes Meet, handles job deep-links, and registers chat ID for automated push alerts."""
     chat_id = update.effective_chat.id
     config.add_subscriber(chat_id)
-    
+
+    # Support private deep-links from email notifications: /start job_<id>
+    if context.args and context.args[0].startswith("job_"):
+        try:
+            job_id = int(context.args[0].replace("job_", "").strip())
+            job_rec = chat_cleaner.get_job_by_id(job_id)
+            if job_rec:
+                detail_msg = job_engine.format_telegram_job_detail(job_rec)
+                await update.message.reply_text(
+                    detail_msg,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=get_job_action_keyboard(job_id, job_rec.get("apply_url", "")),
+                    disable_web_page_preview=True,
+                )
+                return
+        except ValueError:
+            pass
+
     welcome_text = (
         f"👑 <b>MEETBOT IS ONLINE | {config.TARGET_USER.upper()}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"Meet, your dedicated AI IPO Intelligence & Execution Agent is active.\n"
-        f"🤖 <b>100% Proactive Live Watcher:</b> Active 24/7 with zero SME protection and instant broker deep-links!\n\n"
-        f"🛡️ <b>Core Directives:</b>\n"
+        f"Meet, your dedicated <b>AI IPO Intelligence</b> &amp; <b>Personal Job Hunter</b> Agent is active.\n\n"
+        f"💼 <b>Personal Job Hunter (Dual Track):</b>\n"
+        f"• <b>Locations:</b> Ahmedabad, Gandhinagar, Remote &amp; Hybrid (India)\n"
+        f"• <b>Track 1:</b> Full Stack / Software Dev (Professional experience)\n"
+        f"• <b>Track 2:</b> AI / ML (Internships, Paid Internships, Freshers &amp; Trainees)\n"
+        f"• <b>Email Alerts:</b> Sent to <code>{config.NOTIFICATION_EMAIL}</code> (drafts only, never auto-applied)\n"
+        f"• <b>Resume:</b> Upload any PDF/DOCX in chat to update your private profile\n\n"
+        f"🛡️ <b>IPO Core Directives:</b>\n"
         f"• Capital Limit: <b>Strictly ₹14,000 – ₹16,000</b> (1 Mainline Retail Lot)\n"
-        f"• Execution Strategy: <b>Cut-off Price only</b> (SEBI lottery model)\n"
-        f"• Hard Filters: <b>GMP ≥ 25%</b> & <b>Day 3 QIB ≥ 25x</b>\n"
-        f"• Retail Trap Defense: High Retail (&gt;10x) with Cold QIB (&lt;5x) is an immediate <b>AVOID</b>\n"
-        f"• Shareholder Quota Radar: Early alerts to buy 1 parent share for double quota\n"
-        f"• 💰 <b>P&L Tracking:</b> Track your listing returns with <code>/pnl</code>\n"
-        f"• ⏳ <b>Auto-Clean:</b> Chats auto-disappear after 24h. Pin any message in Telegram to keep it!\n"
+        f"• Hard Filters: <b>GMP ≥ 25%</b> &amp; <b>Day 3 QIB ≥ 25x</b>\n"
+        f"• ⏳ <b>Auto-Clean:</b> Unpinned messages auto-disappear after 24h\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
     avatar_path = Path(__file__).parent / "assets" / "meetbot_avatar.jpg"
@@ -183,21 +227,21 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     help_text = (
         f"📋 <b>MEETBOT COMMAND DIRECTORY</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• <b>/start</b> — Initialize MeetBot & open control panel\n"
-        f"• <b>/force_scan</b> — Instantly audit live market & push proactive triggers\n"
-        f"• <b>/pnl</b> — View lifetime realized listing profits & win rates\n"
-        f"• <b>/pnl add &lt;IPO&gt; &lt;Amount&gt;</b> — Log realized listing profit (e.g. /pnl add Bajaj Housing 18190)\n"
-        f"• <b>/secretary_test</b> — Immediate proactive briefing from Meet's Financial Secretary\n"
-        f"• <b>/clear</b> — Instantly clear chat in 1-2s (pinned messages stay safe)\n"
-        f"• <b>/scan</b> — On-demand market scan against Godfather Profit Matrix\n"
-        f"• <b>/ipo &lt;name&gt;</b> — Full Profit & Risk Report for ANY IPO\n"
-        f"• <b>Send any IPO Name directly in chat</b> (e.g. <code>money view Ltd ipo name</code>, <code>Swiggy</code>) for instant analysis!\n"
-        f"• <b>/ipos</b> or <b>/live</b> — List active mainline IPOs & quick verdicts\n"
-        f"• <b>/gmp</b> — Live Grey Market Premium ranking table\n"
-        f"• <b>/verdict &lt;ipo_name&gt;</b> — Instant MeetBot Decision & Action Checklist\n"
-        f"• <b>/radar</b> — Shareholder Quota Radar (Parent company opportunities)\n"
-        f"• <b>/testalert</b> — Push simulated live Godfather Direct Push Alert\n"
-        f"• <b>/rules</b> — The MeetBot Investment Protocol\n"
+        f"<b>💼 PERSONAL JOB HUNTER:</b>\n"
+        f"• <b>/jobs</b> (or <b>/job_scan</b>) — Live dual-track job scan (Telegram + Gmail)\n"
+        f"• <b>/fullstack</b> — Track 1: Full Stack / Software Dev matches\n"
+        f"• <b>/aiml</b> — Track 2: AI / ML Internships, Freshers &amp; Trainees\n"
+        f"• <b>/job &lt;id&gt;</b> — View full job details &amp; complete application draft\n"
+        f"• <b>/resume</b> — View private parsed resume profile (send PDF/DOCX to update)\n"
+        f"• <b>/email_test</b> — Send test job notification email to <code>{config.NOTIFICATION_EMAIL}</code>\n\n"
+        f"<b>👑 IPO INTELLIGENCE:</b>\n"
+        f"• <b>/start</b> — Initialize MeetBot &amp; open control panel\n"
+        f"• <b>/force_scan</b> — Instantly audit live IPO market &amp; push triggers\n"
+        f"• <b>/pnl</b> | <b>/pnl add &lt;IPO&gt; &lt;Amount&gt;</b> — Personal listing P&amp;L tracker\n"
+        f"• <b>/secretary_test</b> — Financial Secretary briefing\n"
+        f"• <b>/ipo &lt;name&gt;</b> or send any IPO name — Deep IPO Profit &amp; Risk Report\n"
+        f"• <b>/ipos</b> | <b>/gmp</b> | <b>/verdict &lt;ipo&gt;</b> | <b>/radar</b> | <b>/rules</b>\n"
+        f"• <b>/clear</b> — Instantly clear unpinned chat (pinned stay safe)\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
     await update.message.reply_text(help_text, parse_mode=ParseMode.HTML)
@@ -691,13 +735,358 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=get_main_keyboard()
     )
 
+async def execute_job_hunter_scan(app: Application, notify_telegram: bool = True, notify_email: bool = True) -> dict:
+    """
+    Runs a live dual-track job scan (Full Stack + AI/ML), scores against Meet's
+    parsed resume, saves unseen matches to SQLite, pushes top alerts to Telegram,
+    and sends a structured HTML digest to Meet's configured Gmail (panchalmeet548@gmail.com).
+    """
+    stats = {
+        "total_scraped": 0,
+        "new_saved": 0,
+        "new_full_stack": 0,
+        "new_ai_ml": 0,
+        "telegram_sent": 0,
+        "email_sent": False,
+        "email_status": "",
+    }
+    try:
+        profile = await asyncio.to_thread(resume_manager.get_candidate_profile)
+        listings = await asyncio.to_thread(job_scraper.fetch_all_jobs, enrich_internshala=True)
+        stats["total_scraped"] = len(listings)
+
+        new_records = []
+        for job in listings:
+            if chat_cleaner.is_job_seen(job.job_uid):
+                continue
+            match_info = job_engine.score_job_against_profile(job, profile)
+            subject, body = job_engine.generate_application_draft(job, profile, match_info)
+            record_payload = {
+                "job_uid": job.job_uid,
+                "track": job.track,
+                "title": job.title,
+                "company": job.company,
+                "location": job.location,
+                "work_mode": job.work_mode,
+                "salary": job.salary,
+                "experience_req": match_info["experience_eligibility"],
+                "match_score": match_info["match_score"],
+                "matched_skills": match_info["matched_skills"],
+                "missing_skills": match_info["missing_skills"],
+                "training_notes": match_info["training_notes"],
+                "apply_url": job.apply_url,
+                "source": job.source,
+                "description": job.description,
+                "draft_subject": subject,
+                "draft_body": body,
+            }
+            job_id, is_new = chat_cleaner.save_job_opportunity(record_payload)
+            if is_new and job_id:
+                saved = chat_cleaner.get_job_by_id(job_id)
+                if saved:
+                    saved["experience_eligibility"] = match_info["experience_eligibility"]
+                    new_records.append(saved)
+                    stats["new_saved"] += 1
+                    if saved["track"] == "ai_ml":
+                        stats["new_ai_ml"] += 1
+                    else:
+                        stats["new_full_stack"] += 1
+
+        if not new_records:
+            stats["email_status"] = "No new unseen opportunities."
+            return stats
+
+        # Sort highest match first across both tracks
+        new_records.sort(key=lambda r: r.get("match_score", 0), reverse=True)
+
+        # Push up to top 5 new opportunities to Telegram per cycle to avoid spam
+        if notify_telegram:
+            top_tg = []
+            fs_top = [r for r in new_records if r.get("track") == "full_stack"][:3]
+            ai_top = [r for r in new_records if r.get("track") == "ai_ml"][:3]
+            top_tg = fs_top + ai_top
+            for rec in top_tg[:5]:
+                msg_html = job_engine.format_telegram_job_alert(rec)
+                await broadcast_message(
+                    app,
+                    msg_html,
+                    reply_markup=get_job_action_keyboard(rec["id"], rec.get("apply_url", "")),
+                )
+                chat_cleaner.mark_job_notified(rec["id"], telegram=True)
+                stats["telegram_sent"] += 1
+
+        # Send email digest of top new opportunities (up to 15) to panchalmeet548@gmail.com
+        if notify_email:
+            bot_username = getattr(app.bot, "username", "") or ""
+            email_batch = new_records[:15]
+            ok, status_msg = await asyncio.to_thread(
+                email_notifier.send_job_notification_email,
+                email_batch,
+                config.NOTIFICATION_EMAIL,
+                bot_username,
+            )
+            stats["email_sent"] = ok
+            stats["email_status"] = status_msg
+            if ok:
+                for rec in email_batch:
+                    chat_cleaner.mark_job_notified(rec["id"], email=True)
+
+    except Exception as e:
+        logger.error(f"Error in execute_job_hunter_scan: {e}", exc_info=True)
+        stats["error"] = str(e)
+
+    return stats
+
+
+async def cmd_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Triggers a live dual-track Job Hunter scan and summarizes results."""
+    msg_target = update.message if update.message else update.callback_query.message
+    chat_id = update.effective_chat.id
+    config.add_subscriber(chat_id)
+
+    await msg_target.reply_text(
+        "💼 <i>MeetBot Personal Job Hunter is scanning Ahmedabad, Gandhinagar, Remote &amp; Hybrid opportunities across Full Stack &amp; AI/ML tracks...</i>",
+        parse_mode=ParseMode.HTML,
+    )
+
+    stats = await execute_job_hunter_scan(context.application, notify_telegram=True, notify_email=True)
+    db_stats = chat_cleaner.get_job_stats()
+
+    email_line = (
+        f"✅ Delivered to <code>{config.NOTIFICATION_EMAIL}</code>"
+        if stats.get("email_sent")
+        else f"ℹ️ {stats.get('email_status') or 'Email skipped (configure SMTP_USER & SMTP_APP_PASSWORD in .env)'}"
+    )
+
+    summary = (
+        f"💼 <b>MEETBOT JOB HUNTER SCAN COMPLETE</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Eligible Live Listings Found:</b> {stats['total_scraped']}\n"
+        f"• <b>New Unseen Matches Saved:</b> {stats['new_saved']} "
+        f"(💻 Full Stack: {stats['new_full_stack']} | 🤖 AI/ML: {stats['new_ai_ml']})\n"
+        f"• <b>Pushed to Telegram:</b> {stats['telegram_sent']}\n"
+        f"• <b>Gmail Notification:</b> {email_line}\n\n"
+        f"📊 <b>Tracked Job Ledger:</b> {db_stats['total']} total "
+        f"(Full Stack: {db_stats['full_stack']} | AI/ML: {db_stats['ai_ml']} | Applied: {db_stats['applied']})\n"
+        f"💡 Use <code>/fullstack</code> or <code>/aiml</code> to browse top saved matches anytime.\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    )
+    await msg_target.reply_text(summary, parse_mode=ParseMode.HTML)
+
+
+async def _display_job_track(update: Update, context: ContextTypes.DEFAULT_TYPE, track: str, header_title: str, empty_label: str):
+    """Shared helper to display Track 1 (Full Stack) or Track 2 (AI/ML) opportunities."""
+    msg_target = update.message if update.message else update.callback_query.message
+    jobs = chat_cleaner.get_recent_jobs(track=track, limit=5)
+    if not jobs:
+        await msg_target.reply_text(f"🔄 <i>Fetching {empty_label} opportunities...</i>", parse_mode=ParseMode.HTML)
+        await execute_job_hunter_scan(context.application, notify_telegram=False, notify_email=True)
+        jobs = chat_cleaner.get_recent_jobs(track=track, limit=5)
+
+    if not jobs:
+        await msg_target.reply_text(
+            f"ℹ️ No matching {empty_label} roles found right now. Try <code>/jobs</code> later.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await msg_target.reply_text(f"{header_title} (Top {len(jobs)})</b>", parse_mode=ParseMode.HTML)
+    for rec in jobs:
+        await msg_target.reply_text(
+            job_engine.format_telegram_job_alert(rec),
+            parse_mode=ParseMode.HTML,
+            reply_markup=get_job_action_keyboard(rec["id"], rec.get("apply_url", "")),
+            disable_web_page_preview=True,
+        )
+
+
+async def cmd_fullstack(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Displays top Track 1 (Full Stack / Software Development) matches."""
+    await _display_job_track(
+        update,
+        context,
+        track="full_stack",
+        header_title="💻 <b>TRACK 1: FULL STACK / SOFTWARE DEV",
+        empty_label="Track 1 (Full Stack)",
+    )
+
+
+async def cmd_aiml(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Displays top Track 2 (AI/ML Entry-Level, Internships, Freshers & Trainees) matches."""
+    await _display_job_track(
+        update,
+        context,
+        track="ai_ml",
+        header_title="🤖 <b>TRACK 2: AI / ML ENTRY-LEVEL &amp; INTERNSHIPS",
+        empty_label="Track 2 (AI/ML Entry-Level &amp; Internships)",
+    )
+
+
+async def cmd_job_detail(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Displays full job description, skill/training breakdown, and complete application draft."""
+    msg_target = update.message if update.message else update.callback_query.message
+    if not context.args:
+        await msg_target.reply_text("💡 Usage: <code>/job &lt;job_id&gt;</code> (e.g. <code>/job 1</code>)", parse_mode=ParseMode.HTML)
+        return
+    try:
+        job_id = int(context.args[0].lstrip("#"))
+    except ValueError:
+        await msg_target.reply_text("⚠️ Please enter a numeric job ID, e.g. <code>/job 1</code>", parse_mode=ParseMode.HTML)
+        return
+
+    rec = chat_cleaner.get_job_by_id(job_id)
+    if not rec:
+        await msg_target.reply_text(f"⚠️ Job <code>#{job_id}</code> not found.", parse_mode=ParseMode.HTML)
+        return
+
+    await msg_target.reply_text(
+        job_engine.format_telegram_job_detail(rec),
+        parse_mode=ParseMode.HTML,
+        reply_markup=get_job_action_keyboard(job_id, rec.get("apply_url", "")),
+        disable_web_page_preview=True,
+    )
+
+
+async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Displays Meet's private parsed resume summary (never exposed publicly)."""
+    msg_target = update.message if update.message else update.callback_query.message
+    profile = await asyncio.to_thread(resume_manager.get_candidate_profile)
+    summary = resume_manager.format_profile_telegram_summary(profile)
+    await msg_target.reply_text(summary, parse_mode=ParseMode.HTML)
+
+
+async def cmd_email_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Tests SMTP delivery to Meet's configured Gmail (panchalmeet548@gmail.com)."""
+    msg_target = update.message if update.message else update.callback_query.message
+    jobs = chat_cleaner.get_recent_jobs(limit=2)
+    if not jobs:
+        # Build a realistic preview item from parsed profile without saving to seen ledger
+        profile = await asyncio.to_thread(resume_manager.get_candidate_profile)
+        sample_job = job_scraper.JobListing(
+            title="AI/ML Engineer Intern",
+            company="MeetBot Test Notification",
+            location="Ahmedabad / Remote",
+            work_mode="Hybrid",
+            salary="₹15,000 /month",
+            experience_req="Internship / Entry-Level",
+            description="Sample verification email showing Track 2 AI/ML layout and expandable draft.",
+            apply_url="https://internshala.com",
+            source="Email Test",
+            track="ai_ml",
+            is_internship=True,
+            provides_training=True,
+        )
+        m = job_engine.score_job_against_profile(sample_job, profile)
+        subj, body = job_engine.generate_application_draft(sample_job, profile, m)
+        jobs = [{
+            "id": 0,
+            "track": "ai_ml",
+            "title": sample_job.title,
+            "company": sample_job.company,
+            "location": sample_job.location,
+            "work_mode": sample_job.work_mode,
+            "salary": sample_job.salary,
+            "experience_eligibility": m["experience_eligibility"],
+            "match_score": m["match_score"],
+            "matched_skills": m["matched_skills"],
+            "missing_skills": m["missing_skills"],
+            "training_notes": m["training_notes"],
+            "apply_url": sample_job.apply_url,
+            "description": sample_job.description,
+            "draft_subject": subj,
+            "draft_body": body,
+        }]
+
+    bot_username = getattr(context.bot, "username", "") or ""
+    ok, status_msg = await asyncio.to_thread(
+        email_notifier.send_job_notification_email,
+        jobs,
+        config.NOTIFICATION_EMAIL,
+        bot_username,
+    )
+    icon = "✅" if ok else "⚠️"
+    await msg_target.reply_text(
+        f"{icon} <b>Email Notification Test ({config.NOTIFICATION_EMAIL}):</b>\n<code>{status_msg}</code>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def handle_resume_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handles PDF/DOCX resume uploads in private Telegram chat to update Meet's profile."""
+    if not update.effective_message or not update.effective_message.document:
+        return
+    doc = update.effective_message.document
+    filename = doc.file_name or "resume.pdf"
+    ext = Path(filename).suffix.lower()
+    if ext not in resume_manager.ALLOWED_EXTENSIONS:
+        await update.effective_message.reply_text(
+            "⚠️ Please upload a <b>PDF</b> or <b>DOCX</b> file to update your stored resume.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    status = await update.effective_message.reply_text(
+        f"📄 <i>Parsing and securely storing <b>{filename}</b>...</i>",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        tg_file = await doc.get_file()
+        file_bytes = bytes(await tg_file.download_as_bytearray())
+        profile = await asyncio.to_thread(resume_manager.ingest_resume_bytes, file_bytes, filename)
+        summary = resume_manager.format_profile_telegram_summary(profile)
+        await status.edit_text(
+            f"✅ <b>Resume updated &amp; stored privately!</b>\n\n{summary}",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as e:
+        logger.error(f"Error processing uploaded resume '{filename}': {e}", exc_info=True)
+        await status.edit_text(
+            f"⚠️ Could not parse <b>{filename}</b>: <code>{e}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles inline keyboard navigation."""
     query = update.callback_query
     await query.answer()
 
     data = query.data
-    if data == "cmd_force_scan":
+    if data == "cmd_jobs":
+        await cmd_jobs(update, context)
+    elif data == "cmd_fullstack":
+        await cmd_fullstack(update, context)
+    elif data == "cmd_aiml":
+        await cmd_aiml(update, context)
+    elif data == "cmd_resume":
+        await cmd_resume(update, context)
+    elif data.startswith("job_detail_"):
+        job_id = int(data.replace("job_detail_", ""))
+        rec = chat_cleaner.get_job_by_id(job_id)
+        if rec:
+            await query.message.reply_text(
+                job_engine.format_telegram_job_detail(rec),
+                parse_mode=ParseMode.HTML,
+                reply_markup=get_job_action_keyboard(job_id, rec.get("apply_url", "")),
+                disable_web_page_preview=True,
+            )
+        else:
+            await query.message.reply_text(f"⚠️ Job #{job_id} not found.")
+    elif data.startswith("job_apply_"):
+        job_id = int(data.replace("job_apply_", ""))
+        chat_cleaner.update_job_status(job_id, "applied")
+        rec = chat_cleaner.get_job_by_id(job_id)
+        title = rec.get("title", f"#{job_id}") if rec else f"#{job_id}"
+        await query.message.reply_text(
+            f"✅ Marked <b>{title}</b> as <b>Approved / Applied</b> in your tracker. "
+            f"Use the Apply link above to submit directly with your approved draft!",
+            parse_mode=ParseMode.HTML,
+        )
+    elif data.startswith("job_skip_"):
+        job_id = int(data.replace("job_skip_", ""))
+        chat_cleaner.update_job_status(job_id, "skipped")
+        await query.message.reply_text(f"⏭️ Skipped job <code>#{job_id}</code>.", parse_mode=ParseMode.HTML)
+    elif data == "cmd_force_scan":
         await cmd_force_scan(update, context)
     elif data == "cmd_ipos":
         await cmd_ipos(update, context)
@@ -887,13 +1276,43 @@ async def auto_delete_loop(app: Application):
             logger.error(f"Error in auto_delete_loop: {e}")
         await asyncio.sleep(config.CLEANUP_INTERVAL_SECONDS)
 
+async def job_hunter_watcher_loop(app: Application):
+    """
+    Continuous background Job Hunter loop.
+    Periodically scans Ahmedabad, Gandhinagar, Remote & Hybrid jobs across
+    Track 1 (Full Stack) and Track 2 (AI/ML), deduplicates, and notifies
+    Telegram + panchalmeet548@gmail.com.
+    """
+    logger.info(
+        f"💼 MeetBot Personal Job Hunter loop active (Interval: {config.JOB_SCAN_INTERVAL_SECONDS}s, Email: {config.NOTIFICATION_EMAIL})"
+    )
+    # Short initial delay so bot finishes startup cleanly
+    await asyncio.sleep(15)
+    while True:
+        try:
+            stats = await execute_job_hunter_scan(app, notify_telegram=True, notify_email=True)
+            if stats.get("new_saved", 0) > 0:
+                logger.info(
+                    f"Job Hunter scan saved {stats['new_saved']} new jobs "
+                    f"(TG: {stats['telegram_sent']}, Email: {stats['email_sent']})"
+                )
+        except Exception as e:
+            logger.error(f"Error in job_hunter_watcher_loop: {e}", exc_info=True)
+        await asyncio.sleep(config.JOB_SCAN_INTERVAL_SECONDS)
+
+
 async def post_init(app: Application):
     """Starts background scheduler coroutines and syncs Telegram profile metadata."""
     chat_cleaner.init_db()
+    try:
+        await asyncio.to_thread(resume_manager.ensure_default_resume_loaded)
+    except Exception as re_err:
+        logger.warning(f"Default resume preload note: {re_err}")
     asyncio.create_task(scheduler_loop(app))
     asyncio.create_task(proactive_market_watcher_loop(app))
+    asyncio.create_task(job_hunter_watcher_loop(app))
     asyncio.create_task(auto_delete_loop(app))
-    logger.info("MeetBot background scheduler, proactive market watcher, & auto-delete cleaner successfully launched via post_init.")
+    logger.info("MeetBot background scheduler, IPO watcher, Job Hunter watcher, & auto-delete cleaner launched via post_init.")
     try:
         await app.bot.set_my_name(name="MeetBot | IPO Intelligence")
         await app.bot.set_my_short_description(
@@ -937,6 +1356,13 @@ def create_bot_app() -> Application:
     app.add_handler(MessageHandler(filters.ALL, incoming_message_tracker, block=False), group=-1)
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("jobs", cmd_jobs))
+    app.add_handler(CommandHandler("job_scan", cmd_jobs))
+    app.add_handler(CommandHandler("fullstack", cmd_fullstack))
+    app.add_handler(CommandHandler("aiml", cmd_aiml))
+    app.add_handler(CommandHandler("job", cmd_job_detail))
+    app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(CommandHandler("email_test", cmd_email_test))
     app.add_handler(CommandHandler("force_scan", cmd_force_scan))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("secretary_test", cmd_secretary_test))
@@ -954,6 +1380,9 @@ def create_bot_app() -> Application:
     app.add_handler(CommandHandler("rules", cmd_rules))
     app.add_handler(CommandHandler("testalert", cmd_testalert))
     app.add_handler(CallbackQueryHandler(button_callback))
+
+    # Handle PDF/DOCX resume uploads securely in private chat
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_resume_upload))
 
     # Catch-all plain text handler for natural IPO queries (e.g. 'money view Ltd ipo name')
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_user_text_message))
