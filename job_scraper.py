@@ -1,21 +1,36 @@
 """
 MeetBot Personal Job Hunter — Multi-Source Dual-Track Job Scraper
 =================================================================
-Scrapes legitimate public job & internship boards for:
-- Locations: Ahmedabad, Gandhinagar, Remote (India/Worldwide), Hybrid (India)
-- Track 1 (full_stack): Full Stack / Software Development (working professional)
-- Track 2 (ai_ml): AI / ML Entry-Level, Internships, Paid Internships, Freshers & Trainees
+Scrapes verified, compliant public job & internship APIs, RSS feeds, and HTML listings:
+Connected & Verified Sources:
+  1. Internshala (Ahmedabad, Gandhinagar, Work from Home — Jobs & Internships)
+  2. Greenhouse Official Boards API (GitLab, Razorpay, Groww, Elastic, Canonical)
+  3. Lever Official Postings API (Meesho, CRED, Paytm, Zeta)
+  4. Remotive Public API
+  5. RemoteOK Public API
+  6. Arbeitnow Public API
+  7. WeWorkRemotely RSS Feeds
+  8. Himalayas Public API
+  9. Jobicy Public API
+ 10. Freshersworld (Ahmedabad, Gandhinagar, Remote IT & AI/ML)
+
+Locations: Ahmedabad, Gandhinagar, Remote (India), Hybrid (India)
+Category A (full_stack): Professional Full Stack / Software Development
+Category B (ai_ml): Entry-level, Fresher, Paid/Unpaid Internships & Trainees
 """
 
 import re
+import time
 import hashlib
 import logging
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Dict, Any
 from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
+
+import config
 
 logger = logging.getLogger("JobScraper")
 
@@ -29,23 +44,21 @@ HEADERS = {
 
 # Location matching constants
 PRIMARY_CITIES = ("ahmedabad", "gandhinagar")
-REMOTE_TOKENS = (
-    "work from home", "wfh", "remote", "anywhere", "worldwide",
-    "global", "pan india", "india", "apac", "asia"
-)
 HYBRID_TOKENS = ("hybrid",)
 DISALLOWED_REMOTE_REGIONS = (
-    "us only", "usa only", "united states only", "uk only", "eu only",
-    "europe only", "canada only", "north america", "latam", "emea",
+    "us only", "usa only", "united states", "u.s.", "canada", "uk only", "eu only",
+    "europe only", "europe", "north america", "latam", "emea", "apac only",
     "germany", "austria", "switzerland", "berlin", "munich", "hamburg",
-    "netherlands", "france", "spain", "poland", "uk", "united kingdom",
-    "australia only", "philippines only"
+    "netherlands", "france", "spain", "poland", "united kingdom",
+    "australia", "philippines", "singapore", "ukraine", "japan", "korea",
+    "romania", "brazil", "mexico", "argentina", "colombia", "americas",
+    "estonia", "portugal", "ireland", "italy", "sweden", "norway", "denmark"
 )
 NON_TARGET_INDIAN_CITIES = (
     "noida", "gurgaon", "gurugram", "delhi", "new delhi", "pune", "mumbai",
     "navi mumbai", "thane", "bengaluru", "bangalore", "hyderabad", "chennai",
     "kolkata", "jaipur", "indore", "surat", "vadodara", "rajkot", "chandigarh",
-    "kochi", "coimbatore", "lucknow", "bhopal", "nagpur"
+    "kochi", "coimbatore", "lucknow", "bhopal", "nagpur", "nagercoil"
 )
 
 # Role classification keywords
@@ -71,7 +84,8 @@ NON_TECH_EXCLUSIONS = (
     "business development", "sales", "telecaller", "digital marketing",
     "seo ", "social media", "content writer", "copywriter", "graphic design",
     "video editor", "ui/ux", "financial analyst", "accountant", "chartered accountant",
-    "customer support", "bpo", "wordpress only", "shopify"
+    "customer support", "bpo", "wordpress only", "shopify", "picker", "packer",
+    "audio transcription", "data entry", "face deduplication"
 )
 
 SCAM_EXCLUSIONS = (
@@ -80,10 +94,31 @@ SCAM_EXCLUSIONS = (
 )
 
 SENIOR_TITLE_EXCLUSIONS = (
-    "principal", "staff engineer", "director", "vp ", "vice president",
+    "principal", "staff engineer", "director", "vice president",
     "head of", "architect", "engineering manager", "tech lead", "lead engineer",
-    "team lead", "senior ", "sr. ", "sr "
+    "team lead", "senior "
 )
+SENIOR_WORD_REGEX = re.compile(r"\b(vp|sr|iii|iv)\b", re.IGNORECASE)
+
+
+def _is_senior_title(title_low: str) -> bool:
+    return any(sen in title_low for sen in SENIOR_TITLE_EXCLUSIONS) or bool(SENIOR_WORD_REGEX.search(title_low))
+
+# ATS boards verified live
+GREENHOUSE_BOARDS = [
+    ("GitLab", "gitlab"),
+    ("Razorpay", "razorpaysoftwareprivatelimited"),
+    ("Groww", "groww"),
+    ("Elastic", "elastic"),
+    ("Canonical", "canonical"),
+]
+
+LEVER_BOARDS = [
+    ("Meesho", "meesho"),
+    ("CRED", "cred"),
+    ("Paytm", "paytm"),
+    ("Zeta", "zeta"),
+]
 
 
 @dataclass
@@ -96,7 +131,11 @@ class JobListing:
     experience_req: str = ""
     description: str = ""
     apply_url: str = ""
+    original_url: str = ""
     source: str = ""
+    platform_job_id: str = ""
+    posted_date: str = ""
+    poster_url: str = ""
     track: str = ""  # "full_stack" or "ai_ml"
     is_internship: bool = False
     is_fresher: bool = False
@@ -105,7 +144,8 @@ class JobListing:
     job_uid: str = ""
 
     def compute_uid(self) -> str:
-        norm = f"{self.source.lower()}|{self.company.lower().strip()}|{self.title.lower().strip()}|{self.apply_url.split('?')[0].lower().strip()}"
+        url_base = (self.original_url or self.apply_url).split("?")[0].rstrip("/").lower().strip()
+        norm = f"{self.source.lower()}|{self.company.lower().strip()}|{self.title.lower().strip()}|{url_base}"
         self.job_uid = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:20]
         return self.job_uid
 
@@ -114,38 +154,90 @@ def _clean_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "")).strip()
 
 
+def _valid_image_url(url: str) -> str:
+    u = (url or "").strip()
+    if u.startswith(("https://", "http://")) and any(ext in u.lower() for ext in (".png", ".jpg", ".jpeg", ".webp", "logo", "avatar", "images")):
+        return u
+    return ""
+
+
 def _dedupe_salary_text(raw: str) -> str:
-    """Cleans duplicated salary strings like '₹ 3,00,000 - 3,20,000 ₹ 3,00,000 - 3,20,000 /year'."""
     s = _clean_text(raw)
     if not s:
         return "Not disclosed"
-    # Detect exact half-duplication before '/year' or '/month'
     m = re.match(r"^(₹[\s\d,.-]+)\s+\1(.*)$", s)
     if m:
         s = _clean_text(f"{m.group(1)} {m.group(2)}")
     return s
 
 
+def _request_with_retry(url: str, timeout: int = 8) -> Optional[requests.Response]:
+    """Performs GET request with configured retry attempts for transient network errors."""
+    attempts = max(1, config.JOB_RETRY_ATTEMPTS + 1)
+    for attempt in range(attempts):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=timeout)
+            if r.status_code == 200:
+                return r
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            return r
+        except requests.RequestException as e:
+            if attempt < attempts - 1:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            logger.debug(f"Request failed for {url}: {e}")
+    return None
+
+
+def verify_application_url(url: str, cache: Optional[Dict[str, bool]] = None) -> bool:
+    """
+    Verifies that a job application URL is genuinely reachable (HTTP status < 400).
+    Uses a per-scan cache to avoid redundant network checks.
+    """
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    if cache is not None and u in cache:
+        return cache[u]
+
+    ok = False
+    try:
+        r = requests.head(u, headers=HEADERS, timeout=5, allow_redirects=True)
+        if r.status_code < 400:
+            ok = True
+        elif r.status_code in (403, 405, 406):
+            # Fallback to lightweight GET if host disallows HEAD
+            rg = requests.get(u, headers=HEADERS, timeout=6, stream=True, allow_redirects=True)
+            ok = rg.status_code < 400
+            rg.close()
+    except requests.RequestException:
+        ok = False
+
+    if cache is not None:
+        cache[u] = ok
+    return ok
+
+
 def matches_location_preference(location: str, title: str = "", description: str = "") -> Tuple[bool, str]:
     """
-    Checks Section B location rules:
+    Enforces Location Preferences:
     - Ahmedabad, Gujarat
     - Gandhinagar, Gujarat
-    - Remote opportunities across India (incl. Worldwide/APAC eligible in India)
-    - Hybrid opportunities across India / Ahmedabad / Gandhinagar
-    Returns (is_eligible, normalized_work_mode).
+    - Remote — India (including Worldwide/APAC roles open to India)
+    - Hybrid — India (or Ahmedabad/Gandhinagar hybrid)
     """
     loc_low = _clean_text(location).lower()
     combined = f"{loc_low} {_clean_text(title).lower()} {_clean_text(description[:600]).lower()}"
 
-    # Direct match for Ahmedabad or Gandhinagar
     has_primary_city = any(city in loc_low for city in PRIMARY_CITIES)
     has_hybrid = any(tok in combined for tok in HYBRID_TOKENS)
     has_remote = any(tok in loc_low for tok in ("work from home", "wfh", "remote", "anywhere", "worldwide", "pan india"))
 
-    # Reject explicitly non-India remote restrictions
-    if any(bad in loc_low for bad in DISALLOWED_REMOTE_REGIONS):
-        if "india" not in loc_low and "worldwide" not in loc_low and not has_primary_city:
+    # Reject explicit non-India countries/regions even if tagged remote
+    if any(bad in loc_low for bad in DISALLOWED_REMOTE_REGIONS) or re.search(r"\b(us|usa|uk|eu)\b", loc_low):
+        if "india" not in loc_low and "worldwide" not in loc_low and "anywhere" not in loc_low and not has_primary_city:
             return False, ""
 
     if has_primary_city:
@@ -153,18 +245,18 @@ def matches_location_preference(location: str, title: str = "", description: str
         return True, mode
 
     if has_hybrid:
-        # Hybrid must be in India or Ahmedabad/Gandhinagar (not a foreign country only)
-        if "india" in combined or has_primary_city or not any(bad in combined for bad in DISALLOWED_REMOTE_REGIONS):
+        if "india" in combined or has_primary_city:
             return True, "Hybrid"
+        if not any(c in loc_low for c in NON_TARGET_INDIAN_CITIES) and not any(bad in loc_low for bad in DISALLOWED_REMOTE_REGIONS):
+            return True, "Hybrid"
+        return False, ""
 
     if has_remote:
+        # Reject remote roles explicitly locked to another Indian city (e.g. "Remote - Bangalore only")
+        if any(c in loc_low for c in NON_TARGET_INDIAN_CITIES) and "india" not in loc_low:
+            return False, ""
         return True, "Remote"
 
-    # If location says "India" or "Work From Home"
-    if loc_low in ("india", "pan india") and ("remote" in combined or "hybrid" in combined or "work from home" in combined):
-        return True, "Hybrid" if has_hybrid else "Remote"
-
-    # Reject non-target onsite cities (Noida, Pune, Bengaluru, etc.) unless also Remote/Hybrid/Primary
     if any(c in loc_low for c in NON_TARGET_INDIAN_CITIES):
         return False, ""
 
@@ -172,18 +264,14 @@ def matches_location_preference(location: str, title: str = "", description: str
 
 
 def _extract_required_years(text: str) -> Optional[int]:
-    """Extracts minimum years of experience requested if clearly stated."""
-    matches = re.findall(r"(\d+)\s*(?:\+|to|-|–)?\s*(?:\d+)?\s*(?:year|yr)s?", text.lower())
+    matches = re.findall(r"(\d+)\s*(?:\+|to|-|–)?\s*(?:\d+)?\s*(?:year|yr)s?", (text or "").lower())
     nums = [int(m) for m in matches if m.isdigit() and int(m) <= 20]
     return min(nums) if nums else None
 
 
 def classify_and_filter_job(job: JobListing) -> Optional[JobListing]:
     """
-    Applies Section C & G rules:
-    - Filters out non-tech/irrelevant roles & scams.
-    - Enforces Location Preference (Ahmedabad, Gandhinagar, Remote, Hybrid).
-    - Separates Track 1 (Full Stack / Software Dev) from Track 2 (AI / ML Entry-level & Internships).
+    Separates Category A (Full Stack / Software Dev) from Category B (AI / ML Entry-Level).
     """
     title_low = _clean_text(job.title).lower()
     desc_low = _clean_text(job.description).lower()
@@ -192,23 +280,18 @@ def classify_and_filter_job(job: JobListing) -> Optional[JobListing]:
 
     if not job.title or not job.company or not job.apply_url:
         return None
-
-    # Exclude non-tech roles and scams
     if any(ex in title_low for ex in NON_TECH_EXCLUSIONS):
         return None
     if any(scam in combined for scam in SCAM_EXCLUSIONS):
         return None
 
-    # Enforce location preference
     loc_ok, work_mode = matches_location_preference(job.location, job.title, job.description)
     if not loc_ok:
         return None
     job.work_mode = work_mode
 
-    # Check Track 2 (AI/ML) vs Track 1 (Full Stack / Software Dev)
     is_aiml = any(kw in title_low or kw in tags_low for kw in TRACK2_AIML_KEYWORDS)
     if not is_aiml and any(kw in desc_low[:500] for kw in ("machine learning", "generative ai", "llm", "rag ", "computer vision", "artificial intelligence")):
-        # Only classify as AI/ML if title is also technical/AI-adjacent
         if any(w in title_low for w in ("ai", "ml", "data", "python", "intern", "trainee", "research", "nlp")):
             is_aiml = True
 
@@ -217,10 +300,9 @@ def classify_and_filter_job(job: JobListing) -> Optional[JobListing]:
     if not is_aiml and not is_dev:
         return None
 
-    # Flags for internship / fresher / training
     internship_signal = job.is_internship or any(w in title_low for w in ("intern", "internship", "trainee", "apprentice"))
     fresher_signal = job.is_fresher or any(w in combined for w in ("fresher", "entry level", "entry-level", "junior", "trainee", "0-1", "0 - 1", "0 year"))
-    training_signal = any(w in combined for w in ("training provided", "will be trained", "mentorship", "on-the-job training", "training program", "certificate", "learn "))
+    training_signal = any(w in combined for w in ("training provided", "will be trained", "mentorship", "on-the-job training", "training program", "certificate"))
     job.is_internship = internship_signal
     job.is_fresher = fresher_signal
     job.provides_training = training_signal
@@ -228,9 +310,8 @@ def classify_and_filter_job(job: JobListing) -> Optional[JobListing]:
     min_years = _extract_required_years(f"{job.experience_req} {title_low} {desc_low[:800]}")
 
     if is_aiml:
-        # Track 2: Entry-level / fresher / internship / trainee AI/ML
-        # Do NOT reject for lacking AI/ML experience, only reject senior 3+ yr AI roles
-        if any(sen in title_low for sen in SENIOR_TITLE_EXCLUSIONS):
+        # Category B: AI/ML Entry-level, Fresher, Internships, Trainees
+        if _is_senior_title(title_low):
             return None
         if min_years is not None and min_years >= 3:
             return None
@@ -238,19 +319,19 @@ def classify_and_filter_job(job: JobListing) -> Optional[JobListing]:
         if not job.experience_req:
             job.experience_req = "Internship / Fresher / Entry-Level" if (internship_signal or fresher_signal) else "Entry-Level / Beginner Friendly"
     else:
-        # Track 1: Full Stack / Software Development (Working professional, NOT fresher-only)
-        # Exclude senior 5+ yr / lead roles
-        if any(sen in title_low for sen in SENIOR_TITLE_EXCLUSIONS):
+        # Category A: Full Stack / Software Development (Professional, NOT fresher-only)
+        if _is_senior_title(title_low):
             return None
         if min_years is not None and min_years >= 5:
             return None
-        # Track 1 prioritizes professional employment over student internships
         if internship_signal:
             return None
         job.track = "full_stack"
         if not job.experience_req:
-            job.experience_req = "0–3 years (Professional Full Stack)"
+            job.experience_req = "1–2 Years (Professional Full Stack)"
 
+    if not job.original_url:
+        job.original_url = job.apply_url
     job.compute_uid()
     return job
 
@@ -260,7 +341,6 @@ def classify_and_filter_job(job: JobListing) -> Optional[JobListing]:
 # =======================================================
 
 INTERNSHALA_FEEDS = [
-    # Track 1: Full Stack / Software Development (Professional Jobs)
     ("https://internshala.com/jobs/full-stack-development-jobs-in-ahmedabad/", "Internshala Jobs", False),
     ("https://internshala.com/jobs/web-development-jobs-in-ahmedabad/", "Internshala Jobs", False),
     ("https://internshala.com/jobs/software-development-jobs-in-ahmedabad/", "Internshala Jobs", False),
@@ -275,7 +355,6 @@ INTERNSHALA_FEEDS = [
     ("https://internshala.com/jobs/work-from-home-backend-development-jobs/", "Internshala Jobs", False),
     ("https://internshala.com/jobs/work-from-home-dot-net-jobs/", "Internshala Jobs", False),
     ("https://internshala.com/jobs/work-from-home-php-laravel-jobs/", "Internshala Jobs", False),
-    # Track 2: AI / ML Internships & Fresher Roles
     ("https://internshala.com/internships/artificial-intelligence-internship/", "Internshala Internships", True),
     ("https://internshala.com/internships/machine-learning-internship/", "Internshala Internships", True),
     ("https://internshala.com/internships/data-science-internship/", "Internshala Internships", True),
@@ -285,230 +364,518 @@ INTERNSHALA_FEEDS = [
 ]
 
 
-def _enrich_internshala_description(url: str) -> Tuple[str, List[str]]:
-    """Fetches a concise snippet of skills & description from an Internshala detail page."""
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=6)
-        if r.status_code != 200:
-            return "", []
-        soup = BeautifulSoup(r.text, "html.parser")
-        desc_el = soup.select_one(".internship_details, .text-container")
-        desc = _clean_text(desc_el.get_text(" ", strip=True))[:1800] if desc_el else ""
-        skills = [s.get_text(strip=True) for s in soup.select(".round_tabs_container .round_tabs") if s.get_text(strip=True)]
-        return desc, skills
-    except Exception:
-        return "", []
+def _enrich_internshala_detail(url: str) -> Tuple[str, List[str], str]:
+    """Fetches description, skill tags, and company logo from an Internshala detail page."""
+    r = _request_with_retry(url, timeout=6)
+    if not r or r.status_code != 200:
+        return "", [], ""
+    soup = BeautifulSoup(r.text, "html.parser")
+    desc_el = soup.select_one(".internship_details, .text-container")
+    desc = _clean_text(desc_el.get_text(" ", strip=True))[:1800] if desc_el else ""
+    skills = [s.get_text(strip=True) for s in soup.select(".round_tabs_container .round_tabs") if s.get_text(strip=True)]
+    logo_el = soup.select_one(".internship_logo img, img[alt*='logo' i]")
+    logo_url = urljoin("https://internshala.com", logo_el.get("src")) if logo_el and logo_el.get("src") else ""
+    return desc, skills, _valid_image_url(logo_url)
 
 
-def fetch_internshala_listings(enrich_details: bool = True, max_per_feed: int = 12) -> List[JobListing]:
-    """Scrapes eligible Track 1 and Track 2 listings from Internshala public pages."""
+def fetch_internshala_listings(enrich_details: bool = True, max_per_feed: int = 8) -> List[JobListing]:
     results: List[JobListing] = []
     seen_urls = set()
 
     for feed_url, source_label, is_intern_feed in INTERNSHALA_FEEDS:
-        try:
-            r = requests.get(feed_url, headers=HEADERS, timeout=8)
-            if r.status_code != 200:
+        r = _request_with_retry(feed_url, timeout=8)
+        if not r or r.status_code != 200:
+            continue
+        soup = BeautifulSoup(r.text, "html.parser")
+        cards = soup.select(".individual_internship")
+        added = 0
+
+        for card in cards:
+            if added >= max_per_feed:
+                break
+            title_el = card.select_one(".job-internship-name, h3")
+            comp_el = card.select_one(".company-name")
+            loc_el = card.select_one(".locations")
+            rows = [_clean_text(x.get_text(" ", strip=True)) for x in card.select(".row-1-item")]
+            link_el = card.select_one("a.job-title-href")
+            rel_href = link_el.get("href") if link_el else card.get("data-href")
+
+            if not title_el or not comp_el or not rel_href:
                 continue
-            soup = BeautifulSoup(r.text, "html.parser")
-            cards = soup.select(".individual_internship")
-            added_from_feed = 0
 
-            for card in cards:
-                if added_from_feed >= max_per_feed:
-                    break
-                title_el = card.select_one(".job-internship-name, h3")
-                comp_el = card.select_one(".company-name")
-                loc_el = card.select_one(".locations")
-                rows = [_clean_text(x.get_text(" ", strip=True)) for x in card.select(".row-1-item")]
-                link_el = card.select_one("a.job-title-href")
-                rel_href = link_el.get("href") if link_el else card.get("data-href")
+            apply_url = urljoin("https://internshala.com", rel_href).split("?")[0]
+            if apply_url in seen_urls:
+                continue
 
-                if not title_el or not comp_el or not rel_href:
-                    continue
+            title = _clean_text(title_el.get_text(" ", strip=True))
+            company = _clean_text(comp_el.get_text(" ", strip=True))
+            location = _clean_text(loc_el.get_text(" ", strip=True)) if loc_el else (rows[0] if rows else "")
+            salary = _dedupe_salary_text(rows[1]) if len(rows) >= 2 else "Not disclosed"
+            exp_or_dur = rows[2] if len(rows) >= 3 else ""
+            posted_el = card.select_one(".status-success, .status-info, .status-inactive")
+            posted_date = _clean_text(posted_el.get_text(strip=True)) if posted_el else ""
 
-                apply_url = urljoin("https://internshala.com", rel_href).split("?")[0]
-                if apply_url in seen_urls:
-                    continue
+            pre_ok, _ = matches_location_preference(location, title)
+            if not pre_ok:
+                continue
 
-                title = _clean_text(title_el.get_text(" ", strip=True))
-                company = _clean_text(comp_el.get_text(" ", strip=True))
-                location = _clean_text(loc_el.get_text(" ", strip=True)) if loc_el else (rows[0] if rows else "")
-                salary = _dedupe_salary_text(rows[1]) if len(rows) >= 2 else "Not disclosed"
-                exp_or_dur = rows[2] if len(rows) >= 3 else ""
+            logo_el = card.select_one(".internship_logo img")
+            poster_url = urljoin("https://internshala.com", logo_el.get("src")) if logo_el and logo_el.get("src") else ""
 
-                job = JobListing(
-                    title=title,
-                    company=company,
-                    location=location,
-                    salary=salary,
-                    experience_req=exp_or_dur,
-                    apply_url=apply_url,
-                    source=source_label,
-                    is_internship=is_intern_feed or ("/internship/" in apply_url),
-                )
+            job = JobListing(
+                title=title,
+                company=company,
+                location=location,
+                salary=salary,
+                experience_req=exp_or_dur,
+                apply_url=apply_url,
+                original_url=apply_url,
+                source=source_label,
+                platform_job_id=card.get("internshipid") or apply_url.rsplit("/", 1)[-1],
+                posted_date=posted_date,
+                poster_url=_valid_image_url(poster_url),
+                is_internship=is_intern_feed or ("/internship/" in apply_url),
+            )
 
-                # Quick pre-filter on card before optional detail fetch
-                pre_ok, _ = matches_location_preference(location, title)
-                if not pre_ok:
-                    continue
+            if enrich_details:
+                desc, tags, detail_logo = _enrich_internshala_detail(apply_url)
+                job.description = desc
+                job.raw_tags = tags
+                if not job.poster_url and detail_logo:
+                    job.poster_url = detail_logo
 
-                if enrich_details:
-                    desc, tags = _enrich_internshala_description(apply_url)
-                    job.description = desc
-                    job.raw_tags = tags
-
-                filtered = classify_and_filter_job(job)
-                if filtered:
-                    seen_urls.add(apply_url)
-                    results.append(filtered)
-                    added_from_feed += 1
-        except Exception as e:
-            logger.warning(f"Error scraping Internshala feed {feed_url}: {e}")
+            filtered = classify_and_filter_job(job)
+            if filtered:
+                seen_urls.add(apply_url)
+                results.append(filtered)
+                added += 1
 
     return results
 
 
 # =======================================================
-# SOURCE 2: REMOTIVE PUBLIC API (REMOTE / INDIA ELIGIBLE)
+# SOURCE 2: GREENHOUSE OFFICIAL PUBLIC BOARDS API
+# =======================================================
+
+def fetch_greenhouse_jobs() -> List[JobListing]:
+    results: List[JobListing] = []
+    for company_name, board_token in GREENHOUSE_BOARDS:
+        url = f"https://boards-api.greenhouse.io/v1/boards/{board_token}/jobs?content=true"
+        r = _request_with_retry(url, timeout=8)
+        if not r or r.status_code != 200:
+            continue
+        for item in r.json().get("jobs", []):
+            loc_name = _clean_text((item.get("location") or {}).get("name", ""))
+            content_html = item.get("content", "")
+            desc_text = _clean_text(BeautifulSoup(content_html, "html.parser").get_text(" ", strip=True))[:1800]
+            abs_url = item.get("absolute_url", "")
+            job = JobListing(
+                title=_clean_text(item.get("title", "")),
+                company=company_name,
+                location=loc_name or "Remote",
+                description=desc_text,
+                apply_url=abs_url,
+                original_url=abs_url,
+                source=f"Greenhouse ({company_name})",
+                platform_job_id=str(item.get("id", "")),
+                posted_date=(item.get("updated_at") or "")[:10],
+            )
+            filtered = classify_and_filter_job(job)
+            if filtered:
+                results.append(filtered)
+    return results
+
+
+# =======================================================
+# SOURCE 3: LEVER OFFICIAL PUBLIC POSTINGS API
+# =======================================================
+
+def fetch_lever_jobs() -> List[JobListing]:
+    results: List[JobListing] = []
+    for company_name, slug in LEVER_BOARDS:
+        url = f"https://api.lever.co/v0/postings/{slug}?mode=json"
+        r = _request_with_retry(url, timeout=8)
+        if not r or r.status_code != 200:
+            continue
+        payload = r.json()
+        if not isinstance(payload, list):
+            continue
+        for item in payload:
+            cats = item.get("categories") or {}
+            loc_name = _clean_text(cats.get("location") or "")
+            workplace = _clean_text(item.get("workplaceType") or "")
+            if workplace.lower() in ("remote", "hybrid") and workplace.lower() not in loc_name.lower():
+                loc_name = f"{loc_name} ({workplace})".strip() if loc_name else workplace
+            desc_text = _clean_text(item.get("descriptionPlain") or item.get("additionalPlain") or "")[:1800]
+            hosted = item.get("hostedUrl") or ""
+            apply_u = item.get("applyUrl") or hosted
+            created_ms = item.get("createdAt")
+            posted = time.strftime("%Y-%m-%d", time.gmtime(created_ms / 1000)) if created_ms else ""
+            job = JobListing(
+                title=_clean_text(item.get("text", "")),
+                company=company_name,
+                location=loc_name,
+                description=desc_text,
+                apply_url=apply_u,
+                original_url=hosted or apply_u,
+                source=f"Lever ({company_name})",
+                platform_job_id=str(item.get("id", "")),
+                posted_date=posted,
+                raw_tags=[t for t in (cats.get("team"), cats.get("department")) if t],
+            )
+            filtered = classify_and_filter_job(job)
+            if filtered:
+                results.append(filtered)
+    return results
+
+
+# =======================================================
+# SOURCE 4: REMOTIVE PUBLIC API
 # =======================================================
 
 def fetch_remotive_jobs(limit_per_cat: int = 25) -> List[JobListing]:
-    """Fetches remote software dev and AI/ML/Data jobs from Remotive public API."""
     endpoints = [
         f"https://remotive.com/api/remote-jobs?category=software-dev&limit={limit_per_cat}",
         f"https://remotive.com/api/remote-jobs?category=data&limit={limit_per_cat}",
     ]
     results: List[JobListing] = []
     for url in endpoints:
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=8)
-            if r.status_code != 200:
-                continue
-            payload = r.json()
-            for item in payload.get("jobs", []):
-                desc_html = item.get("description", "")
-                desc_text = _clean_text(BeautifulSoup(desc_html, "html.parser").get_text(" ", strip=True))[:1800]
-                loc = item.get("candidate_required_location") or "Remote"
-                salary = _clean_text(item.get("salary")) or "Not disclosed"
-                job = JobListing(
-                    title=_clean_text(item.get("title", "")),
-                    company=_clean_text(item.get("company_name", "")),
-                    location=f"Remote ({loc})",
-                    salary=salary,
-                    description=desc_text,
-                    apply_url=item.get("url", ""),
-                    source="Remotive",
-                    raw_tags=item.get("tags") or [],
-                )
-                filtered = classify_and_filter_job(job)
-                if filtered:
-                    results.append(filtered)
-        except Exception as e:
-            logger.warning(f"Error querying Remotive API {url}: {e}")
-    return results
-
-
-# =======================================================
-# SOURCE 3: REMOTEOK PUBLIC API (REMOTE / WORLDWIDE)
-# =======================================================
-
-def fetch_remoteok_jobs(limit: int = 40) -> List[JobListing]:
-    """Fetches remote tech/AI jobs from RemoteOK public JSON API."""
-    results: List[JobListing] = []
-    try:
-        r = requests.get("https://remoteok.com/api", headers=HEADERS, timeout=8)
-        if r.status_code != 200:
-            return results
-        items = r.json()
-        # First element is legal notice dict
-        for item in items[1:limit + 1]:
-            if not isinstance(item, dict):
-                continue
-            loc = _clean_text(item.get("location", "")) or "Worldwide"
-            s_min = item.get("salary_min")
-            s_max = item.get("salary_max")
-            salary = f"${s_min:,} - ${s_max:,}/yr" if (s_min and s_max) else "Not disclosed"
-            desc_html = item.get("description", "")
-            desc_text = _clean_text(BeautifulSoup(desc_html, "html.parser").get_text(" ", strip=True))[:1800]
-            job = JobListing(
-                title=_clean_text(item.get("position", "")),
-                company=_clean_text(item.get("company", "")),
-                location=f"Remote ({loc})",
-                salary=salary,
-                description=desc_text,
-                apply_url=item.get("url") or item.get("apply_url") or "",
-                source="RemoteOK",
-                raw_tags=item.get("tags") or [],
-            )
-            filtered = classify_and_filter_job(job)
-            if filtered:
-                results.append(filtered)
-    except Exception as e:
-        logger.warning(f"Error querying RemoteOK API: {e}")
-    return results
-
-
-# =======================================================
-# SOURCE 4: ARBEITNOW PUBLIC API (REMOTE ONLY)
-# =======================================================
-
-def fetch_arbeitnow_jobs(limit: int = 40) -> List[JobListing]:
-    """Fetches remote jobs from Arbeitnow public API that do not exclude India."""
-    results: List[JobListing] = []
-    try:
-        r = requests.get("https://www.arbeitnow.com/api/job-board-api", headers=HEADERS, timeout=8)
-        if r.status_code != 200:
-            return results
-        for item in r.json().get("data", [])[:limit]:
-            if not item.get("remote"):
-                continue
-            loc = _clean_text(item.get("location", ""))
-            desc_html = item.get("description", "")
-            desc_text = _clean_text(BeautifulSoup(desc_html, "html.parser").get_text(" ", strip=True))[:1800]
-            # Only include Arbeitnow remote items explicitly open globally or in India
-            combined_loc = f"{loc} {desc_text[:400]}".lower()
-            if "india" not in combined_loc and "worldwide" not in combined_loc and "anywhere" not in combined_loc:
-                continue
+        r = _request_with_retry(url, timeout=8)
+        if not r or r.status_code != 200:
+            continue
+        for item in r.json().get("jobs", []):
+            desc_text = _clean_text(BeautifulSoup(item.get("description", ""), "html.parser").get_text(" ", strip=True))[:1800]
+            loc = item.get("candidate_required_location") or "Remote"
+            salary = _clean_text(item.get("salary")) or "Not disclosed"
             job = JobListing(
                 title=_clean_text(item.get("title", "")),
                 company=_clean_text(item.get("company_name", "")),
-                location=f"Remote ({loc or 'Worldwide'})",
-                salary="Not disclosed",
+                location=f"Remote ({loc})",
+                salary=salary,
                 description=desc_text,
                 apply_url=item.get("url", ""),
-                source="Arbeitnow",
+                original_url=item.get("url", ""),
+                source="Remotive",
+                platform_job_id=str(item.get("id", "")),
+                posted_date=(item.get("publication_date") or "")[:10],
+                poster_url=_valid_image_url(item.get("company_logo", "")),
                 raw_tags=item.get("tags") or [],
             )
             filtered = classify_and_filter_job(job)
             if filtered:
                 results.append(filtered)
-    except Exception as e:
-        logger.warning(f"Error querying Arbeitnow API: {e}")
     return results
 
 
-def fetch_all_jobs(enrich_internshala: bool = True) -> List[JobListing]:
-    """Aggregates and deduplicates Track 1 & Track 2 jobs across all sources."""
+# =======================================================
+# SOURCE 5: REMOTEOK PUBLIC API
+# =======================================================
+
+def fetch_remoteok_jobs(limit: int = 40) -> List[JobListing]:
+    results: List[JobListing] = []
+    r = _request_with_retry("https://remoteok.com/api", timeout=8)
+    if not r or r.status_code != 200:
+        return results
+    items = r.json()
+    for item in items[1:limit + 1]:
+        if not isinstance(item, dict):
+            continue
+        loc = _clean_text(item.get("location", "")) or "Worldwide"
+        s_min, s_max = item.get("salary_min"), item.get("salary_max")
+        salary = f"${s_min:,} - ${s_max:,}/yr" if (s_min and s_max) else "Not disclosed"
+        desc_text = _clean_text(BeautifulSoup(item.get("description", ""), "html.parser").get_text(" ", strip=True))[:1800]
+        orig = item.get("url") or ""
+        apply_u = item.get("apply_url") or orig
+        job = JobListing(
+            title=_clean_text(item.get("position", "")),
+            company=_clean_text(item.get("company", "")),
+            location=f"Remote ({loc})",
+            salary=salary,
+            description=desc_text,
+            apply_url=apply_u,
+            original_url=orig or apply_u,
+            source="RemoteOK",
+            platform_job_id=str(item.get("id", "")),
+            posted_date=(item.get("date") or "")[:10],
+            poster_url=_valid_image_url(item.get("company_logo", "")),
+            raw_tags=item.get("tags") or [],
+        )
+        filtered = classify_and_filter_job(job)
+        if filtered:
+            results.append(filtered)
+    return results
+
+
+# =======================================================
+# SOURCE 6: ARBEITNOW PUBLIC API
+# =======================================================
+
+def fetch_arbeitnow_jobs(limit: int = 40) -> List[JobListing]:
+    results: List[JobListing] = []
+    r = _request_with_retry("https://www.arbeitnow.com/api/job-board-api", timeout=8)
+    if not r or r.status_code != 200:
+        return results
+    for item in r.json().get("data", [])[:limit]:
+        if not item.get("remote"):
+            continue
+        loc = _clean_text(item.get("location", ""))
+        desc_text = _clean_text(BeautifulSoup(item.get("description", ""), "html.parser").get_text(" ", strip=True))[:1800]
+        combined_loc = f"{loc} {desc_text[:400]}".lower()
+        if "india" not in combined_loc and "worldwide" not in combined_loc and "anywhere" not in combined_loc:
+            continue
+        created_ts = item.get("created_at")
+        posted = time.strftime("%Y-%m-%d", time.gmtime(created_ts)) if isinstance(created_ts, (int, float)) else ""
+        job = JobListing(
+            title=_clean_text(item.get("title", "")),
+            company=_clean_text(item.get("company_name", "")),
+            location=f"Remote ({loc or 'Worldwide'})",
+            description=desc_text,
+            apply_url=item.get("url", ""),
+            original_url=item.get("url", ""),
+            source="Arbeitnow",
+            platform_job_id=str(item.get("slug", "")),
+            posted_date=posted,
+            raw_tags=item.get("tags") or [],
+        )
+        filtered = classify_and_filter_job(job)
+        if filtered:
+            results.append(filtered)
+    return results
+
+
+# =======================================================
+# SOURCE 7: WEWORKREMOTELY RSS
+# =======================================================
+
+def fetch_weworkremotely_jobs() -> List[JobListing]:
+    feeds = [
+        "https://weworkremotely.com/categories/remote-programming-jobs.rss",
+        "https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss",
+    ]
+    results: List[JobListing] = []
+    for url in feeds:
+        r = _request_with_retry(url, timeout=8)
+        if not r or r.status_code != 200:
+            continue
+        soup = BeautifulSoup(r.text, "xml")
+        for it in soup.find_all("item")[:25]:
+            raw_title = _clean_text(it.title.text if it.title else "")
+            if ":" in raw_title:
+                company, title = [p.strip() for p in raw_title.split(":", 1)]
+            else:
+                company, title = "Remote Company", raw_title
+            region = _clean_text(it.find("region").text if it.find("region") else "Anywhere")
+            link = _clean_text(it.link.text if it.link else "")
+            pub = _clean_text(it.pubDate.text if it.pubDate else "")[:16]
+            desc_html = it.description.text if it.description else ""
+            desc_text = _clean_text(BeautifulSoup(desc_html, "html.parser").get_text(" ", strip=True))[:1800]
+            job = JobListing(
+                title=title,
+                company=company,
+                location=f"Remote ({region})",
+                description=desc_text,
+                apply_url=link,
+                original_url=link,
+                source="WeWorkRemotely",
+                platform_job_id=link.rsplit("/", 1)[-1],
+                posted_date=pub,
+            )
+            filtered = classify_and_filter_job(job)
+            if filtered:
+                results.append(filtered)
+    return results
+
+
+# =======================================================
+# SOURCE 8: HIMALAYAS PUBLIC API
+# =======================================================
+
+def fetch_himalayas_jobs(limit: int = 30) -> List[JobListing]:
+    results: List[JobListing] = []
+    r = _request_with_retry(f"https://himalayas.app/jobs/api?limit={limit}", timeout=8)
+    if not r or r.status_code != 200:
+        return results
+    for item in r.json().get("jobs", []):
+        locs = item.get("locationRestrictions") or []
+        loc_str = ", ".join(locs) if locs else "Worldwide"
+        s_min, s_max = item.get("minSalary"), item.get("maxSalary")
+        cur = item.get("currency") or "USD"
+        salary = f"{cur} {s_min:,} - {s_max:,}" if (s_min and s_max) else "Not disclosed"
+        desc_text = _clean_text(BeautifulSoup(item.get("description") or item.get("excerpt") or "", "html.parser").get_text(" ", strip=True))[:1800]
+        orig = item.get("guid") or ""
+        apply_u = item.get("applicationLink") or orig
+        pub_ts = item.get("pubDate")
+        posted = time.strftime("%Y-%m-%d", time.gmtime(pub_ts)) if isinstance(pub_ts, (int, float)) else ""
+        job = JobListing(
+            title=_clean_text(item.get("title", "")),
+            company=_clean_text(item.get("companyName", "")),
+            location=f"Remote ({loc_str})",
+            salary=salary,
+            description=desc_text,
+            apply_url=apply_u,
+            original_url=orig or apply_u,
+            source="Himalayas",
+            platform_job_id=str(item.get("guid", "")).rsplit("/", 1)[-1],
+            posted_date=posted,
+            poster_url=_valid_image_url(item.get("companyLogo", "")),
+            raw_tags=item.get("categories") or [],
+        )
+        filtered = classify_and_filter_job(job)
+        if filtered:
+            results.append(filtered)
+    return results
+
+
+# =======================================================
+# SOURCE 9: JOBICY PUBLIC API
+# =======================================================
+
+def fetch_jobicy_jobs(count: int = 30) -> List[JobListing]:
+    results: List[JobListing] = []
+    r = _request_with_retry(f"https://jobicy.com/api/v2/remote-jobs?count={count}", timeout=8)
+    if not r or r.status_code != 200:
+        return results
+    for item in r.json().get("jobs", []):
+        geo = _clean_text(item.get("jobGeo", "")) or "Anywhere"
+        s_min, s_max = item.get("salaryMin"), item.get("salaryMax")
+        cur = item.get("salaryCurrency") or "USD"
+        salary = f"{cur} {s_min} - {s_max}" if (s_min and s_max) else "Not disclosed"
+        desc_text = _clean_text(BeautifulSoup(item.get("jobDescription") or item.get("jobExcerpt") or "", "html.parser").get_text(" ", strip=True))[:1800]
+        job = JobListing(
+            title=_clean_text(item.get("jobTitle", "")),
+            company=_clean_text(item.get("companyName", "")),
+            location=f"Remote ({geo})",
+            salary=salary,
+            description=desc_text,
+            apply_url=item.get("url", ""),
+            original_url=item.get("url", ""),
+            source="Jobicy",
+            platform_job_id=str(item.get("id", "")),
+            posted_date=(item.get("pubDate") or "")[:10],
+            poster_url=_valid_image_url(item.get("companyLogo", "")),
+            raw_tags=item.get("jobIndustry") or [],
+        )
+        filtered = classify_and_filter_job(job)
+        if filtered:
+            results.append(filtered)
+    return results
+
+
+# =======================================================
+# SOURCE 10: FRESHERSWORLD (AHMEDABAD, GANDHINAGAR, REMOTE)
+# =======================================================
+
+FRESHERSWORLD_FEEDS = [
+    "https://www.freshersworld.com/jobs/jobsearch/ai-ml-jobs-in-ahmedabad",
+    "https://www.freshersworld.com/jobs/jobsearch/python-developer-jobs-in-ahmedabad",
+    "https://www.freshersworld.com/jobs/jobsearch/full-stack-developer-jobs-in-ahmedabad",
+    "https://www.freshersworld.com/jobs/jobsearch/software-developer-jobs-in-gandhinagar",
+]
+
+
+def fetch_freshersworld_jobs() -> List[JobListing]:
+    results: List[JobListing] = []
+    seen = set()
+    for url in FRESHERSWORLD_FEEDS:
+        r = _request_with_retry(url, timeout=8)
+        if not r or r.status_code != 200:
+            continue
+        soup = BeautifulSoup(r.text, "html.parser")
+        for card in soup.select(".job-container"):
+            classes = card.get("class") or []
+            if "archive_job" in classes:
+                continue
+            title_el = card.select_one(".wrap-title, .seo_title, h3, .latest-jobs-title")
+            comp_el = card.select_one(".company-name, .latest-jobs-company-name")
+            loc_el = card.select_one(".job-location, .location-name")
+            disp_url = card.get("job_display_url") or ""
+            job_id = str(card.get("job_id") or "")
+            if not title_el or not comp_el or not disp_url or disp_url in seen:
+                continue
+            title = _clean_text(title_el.get_text(" ", strip=True)).removesuffix("Less").strip()
+            company = _clean_text(comp_el.get_text(" ", strip=True))
+            location = _clean_text(loc_el.get_text(" ", strip=True)) if loc_el else "Ahmedabad"
+            desc = _clean_text(card.get_text(" ", strip=True))[:1000]
+            job = JobListing(
+                title=title,
+                company=company,
+                location=location,
+                description=desc,
+                apply_url=disp_url,
+                original_url=disp_url,
+                source="Freshersworld",
+                platform_job_id=job_id,
+                is_fresher=True,
+            )
+            filtered = classify_and_filter_job(job)
+            if filtered:
+                seen.add(disp_url)
+                results.append(filtered)
+    return results
+
+
+# =======================================================
+# UNIFIED AGGREGATOR WITH SOURCE DIAGNOSTICS & LINK CHECK
+# =======================================================
+
+def fetch_all_jobs_with_report(
+    enrich_internshala: bool = True,
+    verify_links: Optional[bool] = None,
+) -> Tuple[List[JobListing], Dict[str, Dict[str, Any]]]:
+    """
+    Aggregates Track 1 & Track 2 jobs across all connected public sources.
+    Recovers cleanly if any single source fails, and optionally verifies application URLs.
+    Returns (deduplicated_jobs, source_report).
+    """
+    if verify_links is None:
+        verify_links = config.JOB_VERIFY_LINKS
+
+    source_runners = [
+        ("Internshala", lambda: fetch_internshala_listings(enrich_details=enrich_internshala)),
+        ("Greenhouse", fetch_greenhouse_jobs),
+        ("Lever", fetch_lever_jobs),
+        ("Remotive", fetch_remotive_jobs),
+        ("RemoteOK", fetch_remoteok_jobs),
+        ("Arbeitnow", fetch_arbeitnow_jobs),
+        ("WeWorkRemotely", fetch_weworkremotely_jobs),
+        ("Himalayas", fetch_himalayas_jobs),
+        ("Jobicy", fetch_jobicy_jobs),
+        ("Freshersworld", fetch_freshersworld_jobs),
+    ]
+
     all_jobs: List[JobListing] = []
     seen_uids = set()
+    url_cache: Dict[str, bool] = {}
+    source_report: Dict[str, Dict[str, Any]] = {}
 
-    for batch in (
-        fetch_internshala_listings(enrich_details=enrich_internshala),
-        fetch_remotive_jobs(),
-        fetch_remoteok_jobs(),
-        fetch_arbeitnow_jobs(),
-    ):
-        for job in batch:
-            if not job.job_uid:
-                job.compute_uid()
-            if job.job_uid not in seen_uids:
+    for src_name, runner in source_runners:
+        try:
+            batch = runner()
+            kept = 0
+            for job in batch:
+                if not job.job_uid:
+                    job.compute_uid()
+                if job.job_uid in seen_uids:
+                    continue
+                if verify_links and not verify_application_url(job.apply_url, cache=url_cache):
+                    continue
                 seen_uids.add(job.job_uid)
                 all_jobs.append(job)
+                kept += 1
+            source_report[src_name] = {"status": "ok", "count": kept}
+        except Exception as e:
+            logger.warning(f"Source '{src_name}' failed safely: {e}")
+            source_report[src_name] = {"status": "error", "count": 0, "error": str(e)}
 
     logger.info(
-        f"Job scan collected {len(all_jobs)} eligible opportunities "
+        f"Job scan collected {len(all_jobs)} verified eligible jobs "
         f"(Full Stack: {sum(1 for j in all_jobs if j.track == 'full_stack')}, "
         f"AI/ML: {sum(1 for j in all_jobs if j.track == 'ai_ml')})."
     )
-    return all_jobs
+    return all_jobs, source_report
+
+
+def fetch_all_jobs(enrich_internshala: bool = True) -> List[JobListing]:
+    """Convenience wrapper returning only the job list."""
+    jobs, _ = fetch_all_jobs_with_report(enrich_internshala=enrich_internshala)
+    return jobs

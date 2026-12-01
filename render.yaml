@@ -17,6 +17,10 @@ services:
         value: "24"
       - key: DATABASE_PATH
         value: chat_history.db
+      - key: JOB_SCAN_INTERVAL_SECONDS
+        value: "1200"
+      - key: JOB_VERIFY_LINKS
+        value: "true"
       - key: NOTIFICATION_EMAIL
         value: panchalmeet548@gmail.com
       - key: SMTP_HOST

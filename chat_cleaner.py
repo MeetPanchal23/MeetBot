@@ -60,6 +60,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS jobs_seen (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_uid TEXT NOT NULL UNIQUE,
+                platform_job_id TEXT DEFAULT '',
                 track TEXT NOT NULL,
                 title TEXT NOT NULL,
                 company TEXT NOT NULL,
@@ -70,9 +71,13 @@ def init_db():
                 match_score INTEGER DEFAULT 0,
                 matched_skills TEXT DEFAULT '',
                 missing_skills TEXT DEFAULT '',
+                required_skills TEXT DEFAULT '',
                 training_notes TEXT DEFAULT '',
                 apply_url TEXT NOT NULL,
+                original_url TEXT DEFAULT '',
                 source TEXT NOT NULL,
+                posted_date TEXT DEFAULT '',
+                poster_url TEXT DEFAULT '',
                 description TEXT DEFAULT '',
                 draft_subject TEXT DEFAULT '',
                 draft_body TEXT DEFAULT '',
@@ -83,9 +88,42 @@ def init_db():
                 updated_at REAL NOT NULL
             );
         """)
+        # Safe forward migration if DB already existed before new columns
+        cursor.execute("PRAGMA table_info(jobs_seen);")
+        existing_cols = {r["name"] for r in cursor.fetchall()}
+        for col_name, col_def in (
+            ("platform_job_id", "TEXT DEFAULT ''"),
+            ("required_skills", "TEXT DEFAULT ''"),
+            ("original_url", "TEXT DEFAULT ''"),
+            ("posted_date", "TEXT DEFAULT ''"),
+            ("poster_url", "TEXT DEFAULT ''"),
+        ):
+            if col_name not in existing_cols:
+                cursor.execute(f"ALTER TABLE jobs_seen ADD COLUMN {col_name} {col_def};")
+
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_jobs_track_status
             ON jobs_seen (track, status, discovered_at);
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_jobs_dedup_keys
+            ON jobs_seen (platform_job_id, apply_url, company, title);
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS scan_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at REAL NOT NULL,
+                finished_at REAL NOT NULL,
+                ist_time TEXT NOT NULL,
+                trigger_mode TEXT NOT NULL,
+                sources_ok INTEGER DEFAULT 0,
+                sources_failed INTEGER DEFAULT 0,
+                total_found INTEGER DEFAULT 0,
+                new_matched INTEGER DEFAULT 0,
+                telegram_sent INTEGER DEFAULT 0,
+                email_sent INTEGER DEFAULT 0,
+                notes TEXT DEFAULT ''
+            );
         """)
         conn.commit()
     finally:
@@ -405,15 +443,100 @@ def get_active_candidate_profile() -> Optional[Dict[str, Any]]:
         conn.close()
 
 
-def is_job_seen(job_uid: str) -> bool:
-    """Checks whether a job opportunity has already been recorded."""
+def _normalize_url_key(url: str) -> str:
+    """Normalizes URLs for duplicate detection while stripping common tracking query params."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    base = raw.split("#")[0]
+    if "?" in base:
+        path, qs = base.split("?", 1)
+        kept = [
+            p for p in qs.split("&")
+            if p and not p.lower().startswith(("utm_", "ref=", "trk=", "source=", "gh_src="))
+        ]
+        base = f"{path}?{'&'.join(kept)}" if kept else path
+    return base.rstrip("/").lower()
+
+
+def _find_duplicate_job_id(
+    cursor: sqlite3.Cursor,
+    job_uid: str,
+    platform_job_id: str = "",
+    source: str = "",
+    company: str = "",
+    title: str = "",
+    apply_url: str = "",
+    original_url: str = "",
+) -> Optional[int]:
+    """
+    Strict multi-key persistent duplicate check using:
+    1) job_uid
+    2) (source, platform_job_id)
+    3) normalized apply_url / original_url
+    4) normalized (company, title)
+    """
+    cursor.execute("SELECT id FROM jobs_seen WHERE job_uid = ? LIMIT 1;", (job_uid,))
+    row = cursor.fetchone()
+    if row:
+        return int(row["id"])
+
+    if platform_job_id and source:
+        cursor.execute(
+            "SELECT id FROM jobs_seen WHERE source = ? AND platform_job_id = ? LIMIT 1;",
+            (source.strip(), str(platform_job_id).strip()),
+        )
+        row = cursor.fetchone()
+        if row:
+            return int(row["id"])
+
+    for u in (_normalize_url_key(apply_url), _normalize_url_key(original_url)):
+        if u:
+            cursor.execute(
+                "SELECT id FROM jobs_seen WHERE lower(rtrim(apply_url, '/')) = ? OR lower(rtrim(original_url, '/')) = ? LIMIT 1;",
+                (u, u),
+            )
+            row = cursor.fetchone()
+            if row:
+                return int(row["id"])
+
+    if company and title:
+        cursor.execute(
+            "SELECT id FROM jobs_seen WHERE lower(trim(company)) = ? AND lower(trim(title)) = ? LIMIT 1;",
+            (company.lower().strip(), title.lower().strip()),
+        )
+        row = cursor.fetchone()
+        if row:
+            return int(row["id"])
+
+    return None
+
+
+def is_job_seen(
+    job_uid: str,
+    platform_job_id: str = "",
+    source: str = "",
+    company: str = "",
+    title: str = "",
+    apply_url: str = "",
+    original_url: str = "",
+) -> bool:
+    """Checks whether a job opportunity has already been recorded across restarts."""
     conn = get_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT 1 FROM jobs_seen WHERE job_uid = ? LIMIT 1;", (job_uid,))
-        return cursor.fetchone() is not None
+        return _find_duplicate_job_id(
+            cursor,
+            job_uid=job_uid,
+            platform_job_id=platform_job_id,
+            source=source,
+            company=company,
+            title=title,
+            apply_url=apply_url,
+            original_url=original_url,
+        ) is not None
     except Exception as e:
-        logger.error(f"Error checking job_uid {job_uid}: {e}")
+        logger.error(f"Error checking duplicate job '{job_uid}': {e}")
         return False
     finally:
         conn.close()
@@ -421,7 +544,7 @@ def is_job_seen(job_uid: str) -> bool:
 
 def save_job_opportunity(job_data: Dict[str, Any]) -> Tuple[int, bool]:
     """
-    Saves a new job opportunity if unseen.
+    Saves a new job opportunity if unseen across all duplicate keys.
     Returns (job_id, is_new).
     """
     job_uid = job_data["job_uid"]
@@ -429,20 +552,30 @@ def save_job_opportunity(job_data: Dict[str, Any]) -> Tuple[int, bool]:
     conn = get_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT id FROM jobs_seen WHERE job_uid = ? LIMIT 1;", (job_uid,))
-        existing = cursor.fetchone()
-        if existing:
-            return int(existing["id"]), False
+        existing_id = _find_duplicate_job_id(
+            cursor,
+            job_uid=job_uid,
+            platform_job_id=str(job_data.get("platform_job_id") or ""),
+            source=str(job_data.get("source") or ""),
+            company=str(job_data.get("company") or ""),
+            title=str(job_data.get("title") or ""),
+            apply_url=str(job_data.get("apply_url") or ""),
+            original_url=str(job_data.get("original_url") or ""),
+        )
+        if existing_id is not None:
+            return existing_id, False
 
         cursor.execute("""
             INSERT INTO jobs_seen (
-                job_uid, track, title, company, location, work_mode, salary,
-                experience_req, match_score, matched_skills, missing_skills,
-                training_notes, apply_url, source, description, draft_subject,
-                draft_body, notified_telegram, notified_email, status, discovered_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                job_uid, platform_job_id, track, title, company, location, work_mode, salary,
+                experience_req, match_score, matched_skills, missing_skills, required_skills,
+                training_notes, apply_url, original_url, source, posted_date, poster_url,
+                description, draft_subject, draft_body, notified_telegram, notified_email,
+                status, discovered_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """, (
             job_uid,
+            str(job_data.get("platform_job_id") or ""),
             job_data.get("track", "full_stack"),
             job_data.get("title", ""),
             job_data.get("company", ""),
@@ -453,9 +586,13 @@ def save_job_opportunity(job_data: Dict[str, Any]) -> Tuple[int, bool]:
             int(job_data.get("match_score", 0)),
             json.dumps(job_data.get("matched_skills", []), ensure_ascii=False),
             json.dumps(job_data.get("missing_skills", []), ensure_ascii=False),
+            json.dumps(job_data.get("required_skills", []), ensure_ascii=False),
             job_data.get("training_notes", ""),
-            job_data.get("apply_url", ""),
+            (job_data.get("apply_url") or "").strip(),
+            (job_data.get("original_url") or job_data.get("apply_url") or "").strip(),
             job_data.get("source", ""),
+            job_data.get("posted_date", ""),
+            job_data.get("poster_url", ""),
             job_data.get("description", ""),
             job_data.get("draft_subject", ""),
             job_data.get("draft_body", ""),
@@ -476,7 +613,7 @@ def save_job_opportunity(job_data: Dict[str, Any]) -> Tuple[int, bool]:
 
 def _deserialize_job_row(row: sqlite3.Row) -> Dict[str, Any]:
     d = dict(row)
-    for field in ("matched_skills", "missing_skills"):
+    for field in ("matched_skills", "missing_skills", "required_skills"):
         try:
             d[field] = json.loads(d.get(field) or "[]")
         except Exception:
@@ -589,6 +726,56 @@ def get_job_stats() -> Dict[str, int]:
         }
     except Exception:
         return {"total": 0, "full_stack": 0, "ai_ml": 0, "applied": 0, "approved": 0}
+    finally:
+        conn.close()
+
+
+def record_scan_log(
+    started_at: float,
+    finished_at: float,
+    ist_time: str,
+    trigger_mode: str,
+    sources_ok: int,
+    sources_failed: int,
+    total_found: int,
+    new_matched: int,
+    telegram_sent: int,
+    email_sent: int,
+    notes: str = "",
+) -> int:
+    """Persists automatic/manual scan execution logs into SQLite."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO scan_logs (
+                started_at, finished_at, ist_time, trigger_mode,
+                sources_ok, sources_failed, total_found, new_matched,
+                telegram_sent, email_sent, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """, (
+            started_at, finished_at, ist_time, trigger_mode,
+            sources_ok, sources_failed, total_found, new_matched,
+            telegram_sent, email_sent, notes,
+        ))
+        conn.commit()
+        return int(cursor.lastrowid)
+    except Exception as e:
+        logger.error(f"Error recording scan log: {e}")
+        return 0
+    finally:
+        conn.close()
+
+
+def get_recent_scan_logs(limit: int = 10) -> List[Dict[str, Any]]:
+    """Returns latest scan execution logs."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM scan_logs ORDER BY id DESC LIMIT ?;", (limit,))
+        return [dict(r) for r in cursor.fetchall()]
+    except Exception:
+        return []
     finally:
         conn.close()
 

@@ -40,43 +40,69 @@ def _short_preview(text: str, max_chars: int = 240) -> str:
 def _render_job_card_html(job: Dict[str, Any], bot_username: str = "") -> str:
     track = job.get("track", "full_stack")
     is_aiml = track == "ai_ml"
-    track_label = "TRACK 2: AI / ML (Entry-Level / Intern)" if is_aiml else "TRACK 1: Full Stack / Software Dev"
+    track_label = "CATEGORY B: AI / ML (Entry-Level / Intern)" if is_aiml else "CATEGORY A: Full Stack / Software Dev"
     badge_bg = "#eef2ff" if is_aiml else "#ecfdf5"
     badge_fg = "#3730a3" if is_aiml else "#065f46"
 
     company = html.escape(job.get("company", ""))
     position = html.escape(job.get("title", ""))
-    location = html.escape(f"{job.get('location', '')} ({job.get('work_mode', '')})".strip())
+    location = html.escape(job.get("location", ""))
+    work_mode = html.escape(job.get("work_mode", ""))
     salary = html.escape(job.get("salary") or "Not disclosed")
     eligibility = html.escape(job.get("experience_eligibility") or job.get("experience_req") or "See posting")
     match_score = job.get("match_score", 0)
-    matched_skills = html.escape(", ".join(job.get("matched_skills", [])[:6]) or "Core profile")
+    req_skills = html.escape(", ".join((job.get("required_skills") or job.get("matched_skills") or [])[:8]) or "Software Development")
     missing_skills = html.escape(", ".join(job.get("missing_skills", [])[:6]) or "None identified")
     training_notes = html.escape(job.get("training_notes") or "")
     apply_url = html.escape(job.get("apply_url", "#"))
+    original_url = html.escape(job.get("original_url") or job.get("apply_url", "#"))
+    poster_url = (job.get("poster_url") or "").strip()
+    source = html.escape(job.get("source", ""))
+    posted_date = html.escape(job.get("posted_date") or "")
     draft_subject = html.escape(job.get("draft_subject", ""))
     draft_body = html.escape(job.get("draft_body", ""))
-    draft_preview = html.escape(_short_preview(job.get("draft_body", ""), 260))
-    full_desc = html.escape((job.get("description") or "No extended description available.").strip())
+    desc_raw = (job.get("description") or "See official job posting for full description.").strip()
+    desc_preview = html.escape(_short_preview(desc_raw, 260))
+    full_desc = html.escape(desc_raw)
     job_id = job.get("id", "")
 
-    telegram_link_html = ""
+    poster_html = ""
+    if poster_url.startswith(("https://", "http://")):
+        poster_html = (
+            f'<div style="margin-bottom:10px;">'
+            f'<img src="{html.escape(poster_url)}" alt="{company} recruitment poster" '
+            f'style="max-height:64px;max-width:220px;border-radius:6px;border:1px solid #e2e8f0;" />'
+            f'</div>'
+        )
+
+    read_more_link = ""
     if bot_username and job_id:
         tg_url = f"https://t.me/{html.escape(bot_username)}?start=job_{job_id}"
-        telegram_link_html = (
-            f' &nbsp;|&nbsp; <a href="{tg_url}" style="color:#2563eb;text-decoration:none;font-weight:600;">'
-            f'Open Full Details in Private Telegram (#{job_id})</a>'
+        read_more_link = (
+            f'<a href="{tg_url}" style="color:#1e40af;font-weight:700;text-decoration:underline;">'
+            f'READ MORE (Full Details in Private Telegram)</a>'
         )
-    elif job_id:
-        telegram_link_html = f' &nbsp;|&nbsp; <span style="color:#475569;">In Telegram: <code>/job {job_id}</code></span>'
+    else:
+        read_more_link = (
+            f'<a href="{original_url}" style="color:#1e40af;font-weight:700;text-decoration:underline;">'
+            f'READ MORE on {source or "Posting"}</a>'
+        )
 
     aiml_extra_row = ""
     if is_aiml:
         aiml_extra_row = (
-            f'<tr><td style="padding:4px 0;color:#475569;width:155px;"><strong>Skills / Training:</strong></td>'
-            f'<td style="padding:4px 0;color:#0f172a;">Required/Learn: {missing_skills}'
+            f'<tr><td style="padding:4px 0;color:#475569;width:165px;"><strong>AI/ML Skills &amp; Training:</strong></td>'
+            f'<td style="padding:4px 0;color:#0f172a;">To learn: {missing_skills}'
             f'{f" — {training_notes}" if training_notes else ""}</td></tr>'
         )
+
+    posted_row = (
+        f'<tr><td style="padding:4px 0;color:#475569;"><strong>Posted:</strong></td>'
+        f'<td style="padding:4px 0;color:#0f172a;">{posted_date} ({source})</td></tr>'
+        if posted_date
+        else f'<tr><td style="padding:4px 0;color:#475569;"><strong>Source:</strong></td>'
+             f'<td style="padding:4px 0;color:#0f172a;">{source}</td></tr>'
+    )
 
     return f"""
     <div style="border:1px solid #e2e8f0;border-radius:10px;padding:18px;margin-bottom:18px;background:#ffffff;">
@@ -85,63 +111,51 @@ def _render_job_card_html(job: Dict[str, Any], bot_username: str = "") -> str:
           {track_label}
         </span>
       </div>
+      {poster_html}
       <h2 style="margin:0 0 10px 0;font-size:18px;color:#0f172a;">{position} — {company}</h2>
 
       <table style="width:100%;border-collapse:collapse;font-size:14px;line-height:1.45;">
-        <tr>
-          <td style="padding:4px 0;color:#475569;width:155px;"><strong>Company:</strong></td>
-          <td style="padding:4px 0;color:#0f172a;">{company}</td>
-        </tr>
-        <tr>
-          <td style="padding:4px 0;color:#475569;"><strong>Position:</strong></td>
-          <td style="padding:4px 0;color:#0f172a;">{position}</td>
-        </tr>
-        <tr>
-          <td style="padding:4px 0;color:#475569;"><strong>Location:</strong></td>
-          <td style="padding:4px 0;color:#0f172a;">{location}</td>
-        </tr>
-        <tr>
-          <td style="padding:4px 0;color:#475569;"><strong>Salary / Stipend:</strong></td>
-          <td style="padding:4px 0;color:#0f172a;">{salary}</td>
-        </tr>
-        <tr>
-          <td style="padding:4px 0;color:#475569;"><strong>Eligibility:</strong></td>
-          <td style="padding:4px 0;color:#0f172a;">{eligibility}</td>
-        </tr>
-        <tr>
-          <td style="padding:4px 0;color:#475569;"><strong>Resume Match:</strong></td>
-          <td style="padding:4px 0;color:#0f172a;"><strong>{match_score}%</strong> ({matched_skills})</td>
-        </tr>
+        <tr><td style="padding:4px 0;color:#475569;width:165px;"><strong>Company:</strong></td><td style="padding:4px 0;color:#0f172a;">{company}</td></tr>
+        <tr><td style="padding:4px 0;color:#475569;"><strong>Job Title:</strong></td><td style="padding:4px 0;color:#0f172a;">{position}</td></tr>
+        <tr><td style="padding:4px 0;color:#475569;"><strong>Location:</strong></td><td style="padding:4px 0;color:#0f172a;">{location}</td></tr>
+        <tr><td style="padding:4px 0;color:#475569;"><strong>Work Mode:</strong></td><td style="padding:4px 0;color:#0f172a;">{work_mode}</td></tr>
+        <tr><td style="padding:4px 0;color:#475569;"><strong>Salary / Stipend:</strong></td><td style="padding:4px 0;color:#0f172a;">{salary}</td></tr>
+        <tr><td style="padding:4px 0;color:#475569;"><strong>Experience Req.:</strong></td><td style="padding:4px 0;color:#0f172a;">{eligibility}</td></tr>
+        <tr><td style="padding:4px 0;color:#475569;"><strong>Required Skills:</strong></td><td style="padding:4px 0;color:#0f172a;">{req_skills}</td></tr>
+        <tr><td style="padding:4px 0;color:#475569;"><strong>Resume Match:</strong></td><td style="padding:4px 0;color:#0f172a;"><strong>{match_score}%</strong></td></tr>
         {aiml_extra_row}
+        {posted_row}
         <tr>
-          <td style="padding:6px 0;color:#475569;"><strong>Application Link:</strong></td>
+          <td style="padding:6px 0;color:#475569;"><strong>Links:</strong></td>
           <td style="padding:6px 0;">
             <a href="{apply_url}" style="display:inline-block;padding:6px 14px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:13px;">
-              Apply / View Posting
+              Official Application Link
             </a>
-            {telegram_link_html}
+            &nbsp;|&nbsp;
+            <a href="{original_url}" style="color:#2563eb;text-decoration:underline;font-size:13px;">Original Posting</a>
+            &nbsp;|&nbsp;
+            {read_more_link}
           </td>
         </tr>
       </table>
 
-      <div style="margin-top:14px;padding:12px;background:#f8fafc;border-left:3px solid #2563eb;border-radius:4px;">
-        <div style="font-size:12px;font-weight:700;color:#334155;margin-bottom:4px;">
-          APPLICATION EMAIL PREVIEW (Subject: {draft_subject})
-        </div>
-        <div style="font-size:13px;color:#334155;line-height:1.5;">
-          {draft_preview}
-        </div>
+      <div style="margin-top:12px;padding:10px 12px;background:#f8fafc;border-radius:6px;font-size:13px;color:#334155;">
+        <strong>Job Description Preview:</strong> {desc_preview} ({read_more_link})
       </div>
 
-      <details style="margin-top:12px;border:1px solid #e2e8f0;border-radius:6px;padding:10px;background:#fafafa;">
-        <summary style="cursor:pointer;font-size:13px;font-weight:700;color:#1e40af;">
-          Read More — Full Description &amp; Complete Personalized Draft
-        </summary>
-        <div style="margin-top:10px;font-size:13px;color:#334155;line-height:1.55;">
-          <p style="margin:0 0 8px 0;"><strong>Full Description Snippet:</strong><br>{full_desc}</p>
-          <p style="margin:8px 0 4px 0;"><strong>Subject:</strong> {draft_subject}</p>
-          <pre style="white-space:pre-wrap;font-family:Arial,sans-serif;font-size:13px;background:#ffffff;border:1px solid #e2e8f0;padding:10px;border-radius:6px;margin:0;">{draft_body}</pre>
+      <div style="margin-top:12px;padding:12px;background:#f0f9ff;border-left:3px solid #0284c7;border-radius:4px;">
+        <div style="font-size:12px;font-weight:700;color:#0c4a6e;margin-bottom:6px;">
+          READY-TO-USE APPLICATION EMAIL DRAFT (NOT SENT AUTOMATICALLY)
         </div>
+        <div style="font-size:13px;color:#0f172a;margin-bottom:6px;"><strong>Subject:</strong> {draft_subject}</div>
+        <pre style="white-space:pre-wrap;font-family:Arial,sans-serif;font-size:13px;color:#1e293b;margin:0;">{draft_body}</pre>
+      </div>
+
+      <details style="margin-top:10px;border:1px solid #e2e8f0;border-radius:6px;padding:10px;background:#fafafa;">
+        <summary style="cursor:pointer;font-size:13px;font-weight:700;color:#1e40af;">
+          READ MORE — Full Job Description
+        </summary>
+        <div style="margin-top:8px;font-size:13px;color:#334155;line-height:1.55;">{full_desc}</div>
       </details>
     </div>
     """
@@ -190,18 +204,22 @@ def build_job_digest_email(
         "=" * 55,
     ]
     for j in jobs:
-        track_lbl = "AI/ML (Entry-Level / Intern)" if j.get("track") == "ai_ml" else "Full Stack / Software Dev"
+        track_lbl = "Category B: AI/ML (Entry-Level / Intern)" if j.get("track") == "ai_ml" else "Category A: Full Stack / Software Dev"
+        req_sk = ", ".join((j.get("required_skills") or j.get("matched_skills") or [])[:8]) or "Software Development"
         plain_lines.extend([
             f"[{track_lbl}]",
             f"Company: {j.get('company')}",
-            f"Position: {j.get('title')}",
-            f"Location: {j.get('location')} ({j.get('work_mode')})",
+            f"Job Title: {j.get('title')}",
+            f"Location: {j.get('location')}",
+            f"Work Mode: {j.get('work_mode')}",
             f"Salary/Stipend: {j.get('salary') or 'Not disclosed'}",
-            f"Experience Eligibility: {j.get('experience_eligibility') or j.get('experience_req') or 'See posting'}",
-            f"Resume Match: {j.get('match_score')}% ({', '.join(j.get('matched_skills', [])[:5])})",
-            f"Application Link: {j.get('apply_url')}",
-            f"Draft Preview: {_short_preview(j.get('draft_body', ''), 240)}",
-            f"Full Draft Subject: {j.get('draft_subject')}",
+            f"Experience Requirements: {j.get('experience_eligibility') or j.get('experience_req') or 'See posting'}",
+            f"Required Skills: {req_sk}",
+            f"Resume Match: {j.get('match_score')}%",
+            f"Description Preview: {_short_preview(j.get('description', ''), 240)}",
+            f"Original Posting Link: {j.get('original_url') or j.get('apply_url')}",
+            f"Official Application Link: {j.get('apply_url')}",
+            f"Draft Subject: {j.get('draft_subject')}",
             j.get("draft_body", ""),
             "-" * 55,
         ])

@@ -1,10 +1,15 @@
 import os
 import sys
+import time
 import asyncio
+import datetime
 import logging
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
+from typing import Optional
+
+import pytz
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -37,6 +42,22 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger("MeetBotJobHunter")
+
+# Single-instance scheduler & non-overlapping scan guards
+_SCAN_LOCK: Optional[asyncio.Lock] = None
+_SCAN_LOCK_LOOP: Optional[asyncio.AbstractEventLoop] = None
+_SCHEDULER_TASK: Optional[asyncio.Task] = None
+_CLEANER_TASK: Optional[asyncio.Task] = None
+
+
+def _get_scan_lock() -> asyncio.Lock:
+    """Returns an asyncio.Lock bound to the current running event loop."""
+    global _SCAN_LOCK, _SCAN_LOCK_LOOP
+    loop = asyncio.get_running_loop()
+    if _SCAN_LOCK is None or _SCAN_LOCK_LOOP is not loop:
+        _SCAN_LOCK = asyncio.Lock()
+        _SCAN_LOCK_LOOP = loop
+    return _SCAN_LOCK
 
 
 class TrackedBot(ExtBot):
@@ -83,12 +104,12 @@ def get_job_action_keyboard(job_id: int, apply_url: str) -> InlineKeyboardMarkup
     """Inline controls for a discovered job opportunity (never auto-applies)."""
     keyboard = [
         [
-            InlineKeyboardButton("🔗 Apply / Open Posting", url=apply_url or "https://internshala.com"),
-            InlineKeyboardButton("📄 Full Details & Draft", callback_data=f"job_detail_{job_id}"),
+            InlineKeyboardButton("APPLY NOW", url=apply_url or "https://internshala.com"),
+            InlineKeyboardButton("JOB DETAILS", callback_data=f"job_detail_{job_id}"),
         ],
         [
-            InlineKeyboardButton("✅ Approve & Mark Applied", callback_data=f"job_apply_{job_id}"),
-            InlineKeyboardButton("⏭️ Skip", callback_data=f"job_skip_{job_id}"),
+            InlineKeyboardButton("SAVE JOB", callback_data=f"job_save_{job_id}"),
+            InlineKeyboardButton("MARK APPLIED", callback_data=f"job_apply_{job_id}"),
         ],
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -160,15 +181,17 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Displays available Job Hunter commands."""
     help_text = (
-        f"📋 <b>MEETBOT JOB HUNTER COMMANDS</b>\n"
+        f"📋 <b>MEETBOT AUTOMATIC JOB HUNTER</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• <b>/start</b> — Initialize MeetBot &amp; open dashboard\n"
-        f"• <b>/jobs</b> (or <b>/job_scan</b>) — Run live dual-track scan (Telegram + Gmail)\n"
-        f"• <b>/fullstack</b> — Track 1: Full Stack / Software Dev matches\n"
-        f"• <b>/aiml</b> — Track 2: AI / ML Internships, Freshers &amp; Trainees\n"
+        f"🤖 <i>Automatic scanning runs every 20 minutes (24/7, Asia/Kolkata) — no manual action required!</i>\n\n"
+        f"<b>Optional Diagnostic &amp; Browse Commands:</b>\n"
+        f"• <b>/start</b> — Register chat &amp; open dashboard\n"
+        f"• <b>/force_scan</b> (or <b>/jobs</b>) — Optional manual scan &amp; source diagnostics\n"
+        f"• <b>/fullstack</b> — Category A: Full Stack / Software Dev matches\n"
+        f"• <b>/aiml</b> — Category B: AI / ML Internships, Freshers &amp; Trainees\n"
         f"• <b>/job &lt;id&gt;</b> — View full job details &amp; complete personalized email draft\n"
-        f"• <b>/resume</b> — View private parsed resume profile (send PDF/DOCX to replace)\n"
-        f"• <b>/email_test</b> — Send a test job notification to <code>{config.NOTIFICATION_EMAIL}</code>\n"
+        f"• <b>/resume</b> — View private parsed resume profile (from <code>assets/</code>)\n"
+        f"• <b>/email_test</b> — Send a test notification email to <code>{config.NOTIFICATION_EMAIL}</code>\n"
         f"• <b>/rules</b> — View matching rules &amp; safety safeguards\n"
         f"• <b>/clear</b> — Instantly clear unpinned chat (pinned messages stay safe)\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -193,138 +216,221 @@ async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg_target.reply_text(rules_text, parse_mode=ParseMode.HTML)
 
 
-async def execute_job_hunter_scan(app: Application, notify_telegram: bool = True, notify_email: bool = True) -> dict:
+async def execute_job_hunter_scan(
+    app: Application,
+    trigger_mode: str = "auto",
+    notify_telegram: bool = True,
+    notify_email: bool = True,
+) -> dict:
     """
-    Runs a live dual-track job scan (Full Stack + AI/ML), scores against Meet's
-    parsed resume, saves unseen matches to SQLite, pushes top alerts to Telegram,
-    and sends a structured HTML digest to Meet's configured Gmail (panchalmeet548@gmail.com).
+    Runs a non-overlapping dual-track job scan (Category A Full Stack + Category B AI/ML):
+    - Loads candidate profile from assets/Meet_Resume.pdf (or updated private upload).
+    - Scans all verified recruitment sources.
+    - Deduplicates persistently in SQLite (platform_job_id, company, title, URL).
+    - If NO new matching jobs are found: sends NOTHING (silent).
+    - If NEW matching jobs are found: automatically notifies Telegram & panchalmeet548@gmail.com.
     """
-    stats = {
-        "total_scraped": 0,
-        "new_saved": 0,
-        "new_full_stack": 0,
-        "new_ai_ml": 0,
-        "telegram_sent": 0,
-        "email_sent": False,
-        "email_status": "",
-    }
-    try:
-        profile = await asyncio.to_thread(resume_manager.get_candidate_profile)
-        listings = await asyncio.to_thread(job_scraper.fetch_all_jobs, enrich_internshala=True)
-        stats["total_scraped"] = len(listings)
+    lock = _get_scan_lock()
+    if lock.locked():
+        logger.info(f"[{trigger_mode}] Scan skipped because a previous scan is still running.")
+        return {"skipped_overlap": True, "total_scraped": 0, "new_saved": 0, "telegram_sent": 0, "email_sent": False}
 
-        new_records = []
-        for job in listings:
-            if chat_cleaner.is_job_seen(job.job_uid):
-                continue
-            match_info = job_engine.score_job_against_profile(job, profile)
-            subject, body = job_engine.generate_application_draft(job, profile, match_info)
-            record_payload = {
-                "job_uid": job.job_uid,
-                "track": job.track,
-                "title": job.title,
-                "company": job.company,
-                "location": job.location,
-                "work_mode": job.work_mode,
-                "salary": job.salary,
-                "experience_req": match_info["experience_eligibility"],
-                "match_score": match_info["match_score"],
-                "matched_skills": match_info["matched_skills"],
-                "missing_skills": match_info["missing_skills"],
-                "training_notes": match_info["training_notes"],
-                "apply_url": job.apply_url,
-                "source": job.source,
-                "description": job.description,
-                "draft_subject": subject,
-                "draft_body": body,
-            }
-            job_id, is_new = chat_cleaner.save_job_opportunity(record_payload)
-            if is_new and job_id:
-                saved = chat_cleaner.get_job_by_id(job_id)
-                if saved:
-                    saved["experience_eligibility"] = match_info["experience_eligibility"]
-                    new_records.append(saved)
-                    stats["new_saved"] += 1
-                    if saved["track"] == "ai_ml":
-                        stats["new_ai_ml"] += 1
-                    else:
-                        stats["new_full_stack"] += 1
+    async with lock:
+        tz = pytz.timezone(config.TIMEZONE)
+        started_at = time.time()
+        ist_now = datetime.datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S IST")
 
-        if not new_records:
-            stats["email_status"] = "No new unseen opportunities."
-            return stats
+        stats = {
+            "ist_time": ist_now,
+            "trigger_mode": trigger_mode,
+            "total_scraped": 0,
+            "new_saved": 0,
+            "new_full_stack": 0,
+            "new_ai_ml": 0,
+            "telegram_sent": 0,
+            "email_sent": False,
+            "email_status": "",
+            "source_report": {},
+            "sources_ok": 0,
+            "sources_failed": 0,
+        }
 
-        new_records.sort(key=lambda r: r.get("match_score", 0), reverse=True)
-
-        if notify_telegram:
-            fs_top = [r for r in new_records if r.get("track") == "full_stack"][:3]
-            ai_top = [r for r in new_records if r.get("track") == "ai_ml"][:3]
-            for rec in (fs_top + ai_top)[:5]:
-                msg_html = job_engine.format_telegram_job_alert(rec)
-                await broadcast_message(
-                    app,
-                    msg_html,
-                    reply_markup=get_job_action_keyboard(rec["id"], rec.get("apply_url", "")),
-                )
-                chat_cleaner.mark_job_notified(rec["id"], telegram=True)
-                stats["telegram_sent"] += 1
-
-        if notify_email:
-            bot_username = getattr(app.bot, "username", "") or ""
-            email_batch = new_records[:15]
-            ok, status_msg = await asyncio.to_thread(
-                email_notifier.send_job_notification_email,
-                email_batch,
-                config.NOTIFICATION_EMAIL,
-                bot_username,
+        try:
+            profile = await asyncio.to_thread(resume_manager.get_candidate_profile)
+            listings, source_report = await asyncio.to_thread(
+                job_scraper.fetch_all_jobs_with_report,
+                enrich_internshala=True,
             )
-            stats["email_sent"] = ok
-            stats["email_status"] = status_msg
-            if ok:
-                for rec in email_batch:
-                    chat_cleaner.mark_job_notified(rec["id"], email=True)
+            stats["total_scraped"] = len(listings)
+            stats["source_report"] = source_report
+            stats["sources_ok"] = sum(1 for v in source_report.values() if v.get("status") == "ok")
+            stats["sources_failed"] = sum(1 for v in source_report.values() if v.get("status") != "ok")
 
-    except Exception as e:
-        logger.error(f"Error in execute_job_hunter_scan: {e}", exc_info=True)
-        stats["error"] = str(e)
+            new_records = []
+            for job in listings:
+                if chat_cleaner.is_job_seen(
+                    job.job_uid,
+                    platform_job_id=job.platform_job_id,
+                    source=job.source,
+                    company=job.company,
+                    title=job.title,
+                    apply_url=job.apply_url,
+                    original_url=job.original_url,
+                ):
+                    continue
 
-    return stats
+                match_info = job_engine.score_job_against_profile(job, profile)
+                subject, body = job_engine.generate_application_draft(job, profile, match_info)
+                record_payload = {
+                    "job_uid": job.job_uid,
+                    "platform_job_id": job.platform_job_id,
+                    "track": job.track,
+                    "title": job.title,
+                    "company": job.company,
+                    "location": job.location,
+                    "work_mode": job.work_mode,
+                    "salary": job.salary,
+                    "experience_req": match_info["experience_eligibility"],
+                    "match_score": match_info["match_score"],
+                    "matched_skills": match_info["matched_skills"],
+                    "missing_skills": match_info["missing_skills"],
+                    "required_skills": match_info["required_skills"],
+                    "training_notes": match_info["training_notes"],
+                    "apply_url": job.apply_url,
+                    "original_url": job.original_url or job.apply_url,
+                    "source": job.source,
+                    "posted_date": job.posted_date,
+                    "poster_url": job.poster_url,
+                    "description": job.description,
+                    "draft_subject": subject,
+                    "draft_body": body,
+                }
+                job_id, is_new = chat_cleaner.save_job_opportunity(record_payload)
+                if is_new and job_id:
+                    saved = chat_cleaner.get_job_by_id(job_id)
+                    if saved:
+                        saved["experience_eligibility"] = match_info["experience_eligibility"]
+                        new_records.append(saved)
+                        stats["new_saved"] += 1
+                        if saved["track"] == "ai_ml":
+                            stats["new_ai_ml"] += 1
+                        else:
+                            stats["new_full_stack"] += 1
+
+            # SILENT ON EMPTY: If no new matching jobs, send NOTHING to Telegram or Gmail.
+            if not new_records:
+                stats["email_status"] = "No new matching jobs — silent (no notification sent)."
+                logger.info(
+                    f"[{trigger_mode} @ {ist_now}] Scanned {stats['total_scraped']} jobs "
+                    f"({stats['sources_ok']} sources OK, {stats['sources_failed']} failed) | "
+                    f"0 new matches -> Silent."
+                )
+            else:
+                new_records.sort(key=lambda r: r.get("match_score", 0), reverse=True)
+                notify_batch = new_records[: config.JOB_MAX_NOTIFY_PER_SCAN]
+
+                if notify_telegram:
+                    for rec in notify_batch:
+                        await broadcast_job_alert(app, rec)
+                        chat_cleaner.mark_job_notified(rec["id"], telegram=True)
+                        stats["telegram_sent"] += 1
+                        await asyncio.sleep(0.35)
+
+                if notify_email:
+                    bot_username = getattr(app.bot, "username", "") or ""
+                    ok, status_msg = await asyncio.to_thread(
+                        email_notifier.send_job_notification_email,
+                        notify_batch,
+                        config.NOTIFICATION_EMAIL,
+                        bot_username,
+                    )
+                    stats["email_sent"] = ok
+                    stats["email_status"] = status_msg
+                    if ok:
+                        for rec in notify_batch:
+                            chat_cleaner.mark_job_notified(rec["id"], email=True)
+
+                logger.info(
+                    f"[{trigger_mode} @ {ist_now}] Scanned {stats['total_scraped']} jobs | "
+                    f"New saved: {stats['new_saved']} (FS: {stats['new_full_stack']}, AI/ML: {stats['new_ai_ml']}) | "
+                    f"TG sent: {stats['telegram_sent']} | Gmail: {stats['email_sent']} ({stats['email_status']})"
+                )
+
+            finished_at = time.time()
+            chat_cleaner.record_scan_log(
+                started_at=started_at,
+                finished_at=finished_at,
+                ist_time=ist_now,
+                trigger_mode=trigger_mode,
+                sources_ok=stats["sources_ok"],
+                sources_failed=stats["sources_failed"],
+                total_found=stats["total_scraped"],
+                new_matched=stats["new_saved"],
+                telegram_sent=stats["telegram_sent"],
+                email_sent=len(notify_batch) if stats["email_sent"] else 0,
+                notes=stats.get("email_status", ""),
+            )
+
+        except Exception as e:
+            logger.error(f"Error in execute_job_hunter_scan ({trigger_mode}): {e}", exc_info=True)
+            stats["error"] = str(e)
+
+        return stats
 
 
-async def cmd_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Triggers a live dual-track Job Hunter scan and summarizes results."""
+async def cmd_force_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Optional manual diagnostic command to run a scan and inspect source/scheduler logs."""
     msg_target = update.message if update.message else update.callback_query.message
     chat_id = update.effective_chat.id
     config.add_subscriber(chat_id)
 
     await msg_target.reply_text(
-        "💼 <i>MeetBot Personal Job Hunter is scanning Ahmedabad, Gandhinagar, Remote &amp; Hybrid opportunities across Full Stack &amp; AI/ML tracks...</i>",
+        "💼 <i>Running diagnostic dual-track scan across connected recruitment sources...</i>",
         parse_mode=ParseMode.HTML,
     )
 
-    stats = await execute_job_hunter_scan(context.application, notify_telegram=True, notify_email=True)
+    stats = await execute_job_hunter_scan(
+        context.application,
+        trigger_mode="manual",
+        notify_telegram=True,
+        notify_email=True,
+    )
+    if stats.get("skipped_overlap"):
+        await msg_target.reply_text("⏳ A background scan is already running. Try again in a few seconds.")
+        return
+
     db_stats = chat_cleaner.get_job_stats()
+    src_lines = []
+    for sname, sinfo in stats.get("source_report", {}).items():
+        icon = "✅" if sinfo.get("status") == "ok" else "⚠️"
+        src_lines.append(f"  {icon} {sname}: {sinfo.get('count', 0)} eligible")
 
     email_line = (
         f"✅ Delivered to <code>{config.NOTIFICATION_EMAIL}</code>"
         if stats.get("email_sent")
-        else f"ℹ️ {stats.get('email_status') or 'Email skipped (configure SMTP_USER & SMTP_APP_PASSWORD in .env)'}"
+        else f"ℹ️ {stats.get('email_status') or 'No email sent'}"
     )
 
     summary = (
-        f"💼 <b>MEETBOT JOB HUNTER SCAN COMPLETE</b>\n"
+        f"💼 <b>DIAGNOSTIC SCAN REPORT ({stats.get('ist_time', '')})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• <b>Eligible Live Listings Found:</b> {stats['total_scraped']}\n"
-        f"• <b>New Unseen Matches Saved:</b> {stats['new_saved']} "
-        f"(💻 Full Stack: {stats['new_full_stack']} | 🤖 AI/ML: {stats['new_ai_ml']})\n"
-        f"• <b>Pushed to Telegram:</b> {stats['telegram_sent']}\n"
-        f"• <b>Gmail Notification:</b> {email_line}\n\n"
-        f"📊 <b>Tracked Job Ledger:</b> {db_stats['total']} total "
+        f"• <b>Total Eligible Jobs Found:</b> {stats['total_scraped']}\n"
+        f"• <b>New Matches Saved:</b> {stats['new_saved']} "
+        f"(Category A Full Stack: {stats['new_full_stack']} | Category B AI/ML: {stats['new_ai_ml']})\n"
+        f"• <b>Telegram Sent:</b> {stats['telegram_sent']}\n"
+        f"• <b>Gmail Status:</b> {email_line}\n\n"
+        f"<b>Source Status:</b>\n" + "\n".join(src_lines) + "\n\n"
+        f"📊 <b>Persistent DB Ledger:</b> {db_stats['total']} seen "
         f"(Full Stack: {db_stats['full_stack']} | AI/ML: {db_stats['ai_ml']} | Applied: {db_stats['applied']})\n"
-        f"💡 Use <code>/fullstack</code> or <code>/aiml</code> to browse top saved matches anytime.\n"
+        f"🤖 <i>Automatic scheduler runs every 20 minutes independently of this command.</i>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
     await msg_target.reply_text(summary, parse_mode=ParseMode.HTML)
+
+
+async def cmd_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Alias for optional manual diagnostic scan."""
+    await cmd_force_scan(update, context)
 
 
 async def _display_job_track(update: Update, context: ContextTypes.DEFAULT_TYPE, track: str, header_title: str, empty_label: str):
@@ -598,6 +704,15 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         else:
             await query.message.reply_text(f"⚠️ Job #{job_id} not found.")
+    elif data.startswith("job_save_"):
+        job_id = int(data.replace("job_save_", ""))
+        chat_cleaner.update_job_status(job_id, "saved")
+        rec = chat_cleaner.get_job_by_id(job_id)
+        title = rec.get("title", f"#{job_id}") if rec else f"#{job_id}"
+        await query.message.reply_text(
+            f"💾 Saved <b>{title}</b> (<code>#{job_id}</code>) to your shortlist.",
+            parse_mode=ParseMode.HTML,
+        )
     elif data.startswith("job_apply_"):
         job_id = int(data.replace("job_apply_", ""))
         chat_cleaner.update_job_status(job_id, "applied")
@@ -605,13 +720,57 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         title = rec.get("title", f"#{job_id}") if rec else f"#{job_id}"
         await query.message.reply_text(
             f"✅ Marked <b>{title}</b> as <b>Approved / Applied</b> in your tracker. "
-            f"Use the Apply link above to submit directly with your approved draft!",
+            f"Use the APPLY NOW link above to submit directly with your approved draft!",
             parse_mode=ParseMode.HTML,
         )
     elif data.startswith("job_skip_"):
         job_id = int(data.replace("job_skip_", ""))
         chat_cleaner.update_job_status(job_id, "skipped")
         await query.message.reply_text(f"⏭️ Skipped job <code>#{job_id}</code>.", parse_mode=ParseMode.HTML)
+
+
+async def broadcast_job_alert(app: Application, job_rec: dict):
+    """
+    Sends a job notification to all registered subscribers.
+    Attaches the recruitment poster/logo image when available and caption fits Telegram's 1024-char limit.
+    """
+    msg_html = job_engine.format_telegram_job_alert(job_rec)
+    reply_markup = get_job_action_keyboard(job_rec["id"], job_rec.get("apply_url", ""))
+    poster_url = (job_rec.get("poster_url") or "").strip()
+
+    subscribers = config.get_subscribers()
+    if not subscribers:
+        logger.warning("No registered subscribers to broadcast job alert to.")
+        return
+
+    for chat_id in subscribers:
+        sent_photo = False
+        if poster_url.startswith(("https://", "http://")) and len(msg_html) <= 1020:
+            try:
+                await app.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=poster_url,
+                    caption=msg_html,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                )
+                sent_photo = True
+                logger.info(f"Job poster alert sent to {chat_id} (job #{job_rec.get('id')})")
+            except Exception as pe:
+                logger.debug(f"Poster send fallback to text for job #{job_rec.get('id')}: {pe}")
+
+        if not sent_photo:
+            try:
+                await app.bot.send_message(
+                    chat_id=chat_id,
+                    text=msg_html,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+                logger.info(f"Job alert sent to {chat_id} (job #{job_rec.get('id')})")
+            except Exception as e:
+                logger.error(f"Failed to send job alert to {chat_id}: {e}")
 
 
 async def broadcast_message(app: Application, message: str, reply_markup: InlineKeyboardMarkup = None):
@@ -636,26 +795,44 @@ async def broadcast_message(app: Application, message: str, reply_markup: Inline
 
 async def job_hunter_watcher_loop(app: Application):
     """
-    Continuous background Job Hunter loop.
-    Periodically scans Ahmedabad, Gandhinagar, Remote & Hybrid jobs across
-    Track 1 (Full Stack) and Track 2 (AI/ML), deduplicates, and notifies
-    Telegram + panchalmeet548@gmail.com.
+    Fully automatic 24/7 background scheduler (Asia/Kolkata).
+    Runs immediately at startup and then repeats every 20 minutes (1200s):
+    SCAN -> DISCOVER -> FILTER -> MATCH -> SAVE -> NOTIFY TELEGRAM -> NOTIFY GMAIL.
+    Silent when zero new matching jobs are discovered.
     """
+    tz = pytz.timezone(config.TIMEZONE)
+    interval = max(60, int(config.JOB_SCAN_INTERVAL_SECONDS))
     logger.info(
-        f"💼 MeetBot Personal Job Hunter loop active (Interval: {config.JOB_SCAN_INTERVAL_SECONDS}s, Email: {config.NOTIFICATION_EMAIL})"
+        f"💼 Automatic Job Hunter Scheduler started (Interval: {interval}s / {interval // 60} min, "
+        f"TZ: {config.TIMEZONE}, Gmail: {config.NOTIFICATION_EMAIL})"
     )
-    await asyncio.sleep(15)
+    # Brief startup pause so Telegram application finishes initializing polling
+    await asyncio.sleep(3)
+
+    cycle = 0
     while True:
+        cycle += 1
+        ist_now = datetime.datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S IST")
+        logger.info(f"[AUTO-SCHEDULER] Starting scheduled scan cycle #{cycle} at {ist_now}...")
         try:
-            stats = await execute_job_hunter_scan(app, notify_telegram=True, notify_email=True)
-            if stats.get("new_saved", 0) > 0:
-                logger.info(
-                    f"Job Hunter scan saved {stats['new_saved']} new jobs "
-                    f"(TG: {stats['telegram_sent']}, Email: {stats['email_sent']})"
-                )
+            stats = await execute_job_hunter_scan(
+                app,
+                trigger_mode=f"auto_cycle_{cycle}",
+                notify_telegram=True,
+                notify_email=True,
+            )
+            logger.info(
+                f"[AUTO-SCHEDULER] Cycle #{cycle} finished | Scraped: {stats.get('total_scraped', 0)} | "
+                f"New: {stats.get('new_saved', 0)} | TG: {stats.get('telegram_sent', 0)} | "
+                f"Gmail: {stats.get('email_sent', False)}"
+            )
+        except asyncio.CancelledError:
+            logger.info("Job Hunter scheduler loop cancelled cleanly.")
+            raise
         except Exception as e:
-            logger.error(f"Error in job_hunter_watcher_loop: {e}", exc_info=True)
-        await asyncio.sleep(config.JOB_SCAN_INTERVAL_SECONDS)
+            logger.error(f"[AUTO-SCHEDULER] Cycle #{cycle} error recovered: {e}", exc_info=True)
+
+        await asyncio.sleep(interval)
 
 
 async def auto_delete_loop(app: Application):
@@ -668,22 +845,27 @@ async def auto_delete_loop(app: Application):
             deleted_count = await chat_cleaner.cleanup_expired_messages(app.bot)
             if deleted_count > 0:
                 logger.info(f"Auto-delete: cleared {deleted_count} expired messages.")
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"Error in auto_delete_loop: {e}")
         await asyncio.sleep(config.CLEANUP_INTERVAL_SECONDS)
 
 
 async def post_init(app: Application):
-    """Initializes DB, preloads resume, starts background loops, and syncs bot profile."""
+    """Initializes DB, loads resume from assets/, and starts single-instance background loops."""
+    global _SCHEDULER_TASK, _CLEANER_TASK
     chat_cleaner.init_db()
     try:
         await asyncio.to_thread(resume_manager.ensure_default_resume_loaded)
     except Exception as re_err:
         logger.warning(f"Default resume preload note: {re_err}")
 
-    asyncio.create_task(job_hunter_watcher_loop(app))
-    asyncio.create_task(auto_delete_loop(app))
-    logger.info("MeetBot Job Hunter watcher & auto-delete cleaner launched via post_init.")
+    if _SCHEDULER_TASK is None or _SCHEDULER_TASK.done():
+        _SCHEDULER_TASK = asyncio.create_task(job_hunter_watcher_loop(app))
+    if _CLEANER_TASK is None or _CLEANER_TASK.done():
+        _CLEANER_TASK = asyncio.create_task(auto_delete_loop(app))
+    logger.info("MeetBot single-instance 20-min Job Hunter scheduler & auto-delete cleaner launched.")
 
     try:
         await app.bot.set_my_name(name="MeetBot | Personal Job Hunter")
@@ -717,6 +899,7 @@ def create_bot_app() -> Application:
     app.add_handler(MessageHandler(filters.ALL, incoming_message_tracker, block=False), group=-1)
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("force_scan", cmd_force_scan))
     app.add_handler(CommandHandler("jobs", cmd_jobs))
     app.add_handler(CommandHandler("job_scan", cmd_jobs))
     app.add_handler(CommandHandler("fullstack", cmd_fullstack))

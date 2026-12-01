@@ -57,7 +57,10 @@ else:
     RESUME_STORAGE_DIR = DB_FILE.parent / "private_resumes"
 
 # Job Hunter Schedule & Location Preferences
-JOB_SCAN_INTERVAL_SECONDS = int(os.getenv("JOB_SCAN_INTERVAL_SECONDS", "1800"))
+JOB_SCAN_INTERVAL_SECONDS = int(os.getenv("JOB_SCAN_INTERVAL_SECONDS", "1200"))  # 20 minutes
+JOB_VERIFY_LINKS = os.getenv("JOB_VERIFY_LINKS", "true").lower() in ("1", "true", "yes")
+JOB_RETRY_ATTEMPTS = int(os.getenv("JOB_RETRY_ATTEMPTS", "2"))
+JOB_MAX_NOTIFY_PER_SCAN = int(os.getenv("JOB_MAX_NOTIFY_PER_SCAN", "15"))
 JOB_TARGET_LOCATIONS = ["Ahmedabad", "Gandhinagar", "Remote", "Hybrid"]
 
 def get_subscribers() -> set:

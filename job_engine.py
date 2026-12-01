@@ -119,6 +119,7 @@ def score_job_against_profile(job: JobListing, profile: Dict[str, Any]) -> Dict[
             "match_score": score,
             "matched_skills": matched or ["Python", "Software Engineering Basics"],
             "missing_skills": missing,
+            "required_skills": required_skills or ["Python", "Machine Learning"],
             "training_notes": " | ".join(training_parts),
             "experience_eligibility": exp_label,
         }
@@ -142,6 +143,7 @@ def score_job_against_profile(job: JobListing, profile: Dict[str, Any]) -> Dict[
         "match_score": min(99, max(45, score)),
         "matched_skills": matched or ["Full Stack Web Development"],
         "missing_skills": missing,
+        "required_skills": required_skills or ["Full Stack Web Development"],
         "training_notes": "Matches active Full Stack experience (Decent Infoways, Moltech Pvt. Ltd., TechMicra).",
         "experience_eligibility": exp_label,
     }
@@ -219,38 +221,35 @@ def generate_application_draft(
 
 
 def format_telegram_job_alert(job_record: Dict[str, Any]) -> str:
-    """Formats a concise, high-readability Telegram job alert with draft preview."""
+    """Formats a concise Telegram job notification matching MeetBot's exact layout."""
     track = job_record.get("track", "full_stack")
-    track_badge = "🤖 TRACK 2: AI / ML (ENTRY-LEVEL / INTERN)" if track == "ai_ml" else "💻 TRACK 1: FULL STACK / SOFTWARE DEV"
-    matched = ", ".join(job_record.get("matched_skills", [])[:5]) or "Core Stack"
-    missing = job_record.get("missing_skills", [])
-    draft_preview = (job_record.get("draft_body") or "").strip().splitlines()
-    preview_text = "\n".join(draft_preview[:5])
-    if len(preview_text) > 280:
-        preview_text = preview_text[:277] + "..."
+    track_tag = "Category B — AI / ML (Entry-Level / Intern)" if track == "ai_ml" else "Category A — Full Stack / Software Dev"
+    req_list = job_record.get("required_skills") or job_record.get("matched_skills") or []
+    skills_bullets = "\n".join(f"• {html.escape(s)}" for s in req_list[:6]) or "• Software Development"
+    posted = (job_record.get("posted_date") or "").strip()
+    posted_line = f"<b>Posted:</b> {html.escape(posted)}\n" if posted else ""
+    apply_url = html.escape(job_record.get("apply_url", ""))
 
     extra_ai = ""
-    if track == "ai_ml":
-        req_skills = ", ".join(missing[:5]) if missing else "Python / AI fundamentals"
-        extra_ai = (
-            f"📚 <b>Skills to Learn / Required:</b> {html.escape(req_skills)}\n"
-            f"🎓 <b>Track Note:</b> {html.escape(job_record.get('training_notes', 'Entry-level friendly'))}\n"
-        )
+    if track == "ai_ml" and job_record.get("training_notes"):
+        extra_ai = f"<b>AI/ML Note:</b> {html.escape(job_record.get('training_notes', ''))}\n"
 
     return (
-        f"🎯 <b>NEW JOB MATCH | {track_badge}</b>\n"
+        f"🚀 <b>NEW JOB FOUND!</b>\n"
+        f"<i>{track_tag}</i>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏢 <b>Company:</b> {html.escape(job_record.get('company', ''))}\n"
-        f"💼 <b>Position:</b> {html.escape(job_record.get('title', ''))}\n"
-        f"📍 <b>Location:</b> {html.escape(job_record.get('location', ''))} ({html.escape(job_record.get('work_mode', ''))})\n"
-        f"💰 <b>Salary / Stipend:</b> {html.escape(job_record.get('salary', 'Not disclosed'))}\n"
-        f"🪪 <b>Experience Eligibility:</b> {html.escape(job_record.get('experience_eligibility') or job_record.get('experience_req') or 'See posting')}\n"
-        f"📊 <b>Resume Match:</b> <b>{job_record.get('match_score', 0)}%</b> ({html.escape(matched)})\n"
+        f"<b>Company:</b> {html.escape(job_record.get('company', ''))}\n"
+        f"<b>Position:</b> {html.escape(job_record.get('title', ''))}\n"
+        f"<b>Location:</b> {html.escape(job_record.get('location', ''))}\n"
+        f"<b>Work Mode:</b> {html.escape(job_record.get('work_mode', ''))}\n"
+        f"<b>Salary:</b> {html.escape(job_record.get('salary') or 'Not disclosed')}\n"
+        f"<b>Experience:</b> {html.escape(job_record.get('experience_eligibility') or job_record.get('experience_req') or 'See posting')}\n"
+        f"<b>Resume Match:</b> <b>{job_record.get('match_score', 0)}%</b>\n\n"
+        f"<b>Required Skills:</b>\n{skills_bullets}\n\n"
         f"{extra_ai}"
-        f"🔗 <b>Source:</b> {html.escape(job_record.get('source', ''))} | <b>ID:</b> <code>#{job_record.get('id', '')}</code>\n\n"
-        f"✉️ <b>Application Draft Preview:</b>\n"
-        f"<pre>{html.escape(preview_text)}</pre>\n"
-        f"🛡️ <i>Draft only — never sent or applied without your approval.</i>"
+        f"<b>Source:</b> {html.escape(job_record.get('source', ''))}\n"
+        f"{posted_line}"
+        f"<b>Application Link:</b> {apply_url}"
     )
 
 

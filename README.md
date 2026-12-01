@@ -7,7 +7,7 @@
 
 ## 🎯 Overview
 
-MeetBot continuously scans legitimate job and internship boards for opportunities matching Meet Panchal's profile across two strictly separated tracks:
+MeetBot runs **automatically 24/7 every 20 minutes** (`Asia/Kolkata`) on startup—discovering, filtering, matching, saving, and pushing new job & internship openings to **Telegram** and **Gmail (`panchalmeet548@gmail.com`)** without any button clicks or manual commands. When zero new matching jobs are found, it stays completely silent.
 
 1. **Track 1 — Full Stack / Software Development**
    - Evaluates Meet as a working professional (**Full Stack Developer** at Decent Infoways; previously Moltech Pvt. Ltd. and TechMicra IT Solution).
