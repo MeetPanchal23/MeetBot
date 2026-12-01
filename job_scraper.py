@@ -23,6 +23,7 @@ import re
 import time
 import hashlib
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Dict, Any
 from urllib.parse import urljoin
@@ -205,12 +206,12 @@ def verify_application_url(url: str, cache: Optional[Dict[str, bool]] = None) ->
     ok = False
     try:
         r = requests.head(u, headers=HEADERS, timeout=5, allow_redirects=True)
-        if r.status_code < 400:
+        if r.status_code < 400 or r.status_code == 429:
             ok = True
         elif r.status_code in (403, 405, 406):
             # Fallback to lightweight GET if host disallows HEAD
             rg = requests.get(u, headers=HEADERS, timeout=6, stream=True, allow_redirects=True)
-            ok = rg.status_code < 400
+            ok = rg.status_code < 400 or rg.status_code == 429
             rg.close()
     except requests.RequestException:
         ok = False
@@ -379,19 +380,19 @@ def _enrich_internshala_detail(url: str) -> Tuple[str, List[str], str]:
 
 
 def fetch_internshala_listings(enrich_details: bool = True, max_per_feed: int = 8) -> List[JobListing]:
-    results: List[JobListing] = []
+    candidates: List[JobListing] = []
     seen_urls = set()
 
-    for feed_url, source_label, is_intern_feed in INTERNSHALA_FEEDS:
+    def _scrape_feed(feed_tuple):
+        feed_url, source_label, is_intern_feed = feed_tuple
         r = _request_with_retry(feed_url, timeout=8)
         if not r or r.status_code != 200:
-            continue
+            return []
         soup = BeautifulSoup(r.text, "html.parser")
         cards = soup.select(".individual_internship")
-        added = 0
-
+        local_items = []
         for card in cards:
-            if added >= max_per_feed:
+            if len(local_items) >= max_per_feed:
                 break
             title_el = card.select_one(".job-internship-name, h3")
             comp_el = card.select_one(".company-name")
@@ -404,9 +405,6 @@ def fetch_internshala_listings(enrich_details: bool = True, max_per_feed: int = 
                 continue
 
             apply_url = urljoin("https://internshala.com", rel_href).split("?")[0]
-            if apply_url in seen_urls:
-                continue
-
             title = _clean_text(title_el.get_text(" ", strip=True))
             company = _clean_text(comp_el.get_text(" ", strip=True))
             location = _clean_text(loc_el.get_text(" ", strip=True)) if loc_el else (rows[0] if rows else "")
@@ -421,7 +419,6 @@ def fetch_internshala_listings(enrich_details: bool = True, max_per_feed: int = 
 
             logo_el = card.select_one(".internship_logo img")
             poster_url = urljoin("https://internshala.com", logo_el.get("src")) if logo_el and logo_el.get("src") else ""
-
             job = JobListing(
                 title=title,
                 company=company,
@@ -436,21 +433,32 @@ def fetch_internshala_listings(enrich_details: bool = True, max_per_feed: int = 
                 poster_url=_valid_image_url(poster_url),
                 is_internship=is_intern_feed or ("/internship/" in apply_url),
             )
+            if classify_and_filter_job(job):
+                local_items.append(job)
+        return local_items
 
-            if enrich_details:
-                desc, tags, detail_logo = _enrich_internshala_detail(apply_url)
-                job.description = desc
-                job.raw_tags = tags
-                if not job.poster_url and detail_logo:
-                    job.poster_url = detail_logo
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for batch in pool.map(_scrape_feed, INTERNSHALA_FEEDS):
+            for job in batch:
+                if job.apply_url not in seen_urls:
+                    seen_urls.add(job.apply_url)
+                    candidates.append(job)
 
-            filtered = classify_and_filter_job(job)
-            if filtered:
-                seen_urls.add(apply_url)
-                results.append(filtered)
-                added += 1
+    if enrich_details and candidates:
+        def _enrich(j: JobListing) -> JobListing:
+            desc, tags, detail_logo = _enrich_internshala_detail(j.apply_url)
+            j.description = desc
+            j.raw_tags = tags
+            if not j.poster_url and detail_logo:
+                j.poster_url = detail_logo
+            return j
 
-    return results
+        to_enrich = candidates[:25]
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            enriched = list(pool.map(_enrich, to_enrich))
+        candidates = [j for j in (enriched + candidates[25:]) if classify_and_filter_job(j)]
+
+    return candidates
 
 
 # =======================================================
@@ -845,27 +853,49 @@ def fetch_all_jobs_with_report(
 
     all_jobs: List[JobListing] = []
     seen_uids = set()
-    url_cache: Dict[str, bool] = {}
     source_report: Dict[str, Dict[str, Any]] = {}
+    raw_batches: List[Tuple[str, List[JobListing]]] = []
 
-    for src_name, runner in source_runners:
-        try:
-            batch = runner()
-            kept = 0
-            for job in batch:
-                if not job.job_uid:
-                    job.compute_uid()
-                if job.job_uid in seen_uids:
-                    continue
-                if verify_links and not verify_application_url(job.apply_url, cache=url_cache):
-                    continue
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        future_map = {pool.submit(runner): src_name for src_name, runner in source_runners}
+        for fut in as_completed(future_map):
+            src_name = future_map[fut]
+            try:
+                batch = fut.result()
+                raw_batches.append((src_name, batch))
+                source_report[src_name] = {"status": "ok", "count": 0}
+            except Exception as e:
+                logger.warning(f"Source '{src_name}' failed safely: {e}")
+                source_report[src_name] = {"status": "error", "count": 0, "error": str(e)}
+
+    deduped_candidates: List[Tuple[str, JobListing]] = []
+    for src_name, batch in raw_batches:
+        for job in batch:
+            if not job.job_uid:
+                job.compute_uid()
+            if job.job_uid not in seen_uids:
                 seen_uids.add(job.job_uid)
+                deduped_candidates.append((src_name, job))
+
+    if verify_links and deduped_candidates:
+        unique_urls = list({j.apply_url for _, j in deduped_candidates if j.apply_url})
+        url_results: Dict[str, bool] = {}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            fmap = {pool.submit(verify_application_url, u, None): u for u in unique_urls}
+            for fut in as_completed(fmap):
+                u = fmap[fut]
+                try:
+                    url_results[u] = fut.result()
+                except Exception:
+                    url_results[u] = False
+        for src_name, job in deduped_candidates:
+            if url_results.get(job.apply_url, False):
                 all_jobs.append(job)
-                kept += 1
-            source_report[src_name] = {"status": "ok", "count": kept}
-        except Exception as e:
-            logger.warning(f"Source '{src_name}' failed safely: {e}")
-            source_report[src_name] = {"status": "error", "count": 0, "error": str(e)}
+                source_report[src_name]["count"] += 1
+    else:
+        for src_name, job in deduped_candidates:
+            all_jobs.append(job)
+            source_report[src_name]["count"] += 1
 
     logger.info(
         f"Job scan collected {len(all_jobs)} verified eligible jobs "

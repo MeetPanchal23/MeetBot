@@ -662,6 +662,25 @@ def get_recent_jobs(track: Optional[str] = None, limit: int = 10) -> List[Dict[s
         conn.close()
 
 
+def get_pending_telegram_jobs(limit: int = 15) -> List[Dict[str, Any]]:
+    """Returns matched jobs that were saved while no Telegram subscriber was registered yet."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM jobs_seen
+            WHERE notified_telegram = 0 AND status = 'new'
+            ORDER BY match_score DESC, discovered_at DESC
+            LIMIT ?;
+        """, (limit,))
+        return [_deserialize_job_row(r) for r in cursor.fetchall()]
+    except Exception as e:
+        logger.error(f"Error listing pending Telegram jobs: {e}")
+        return []
+    finally:
+        conn.close()
+
+
 def mark_job_notified(job_id: int, telegram: Optional[bool] = None, email: Optional[bool] = None):
     """Updates Telegram/Email notification delivery flags for a job."""
     conn = get_connection()

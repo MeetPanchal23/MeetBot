@@ -177,6 +177,15 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=get_main_keyboard(),
     )
 
+    # If the startup auto-scan saved matches before any subscriber was registered, deliver them now
+    pending = chat_cleaner.get_pending_telegram_jobs(limit=config.JOB_MAX_NOTIFY_PER_SCAN)
+    if pending:
+        for rec in pending:
+            delivered = await broadcast_job_alert(context.application, rec)
+            if delivered > 0:
+                chat_cleaner.mark_job_notified(rec["id"], telegram=True)
+                await asyncio.sleep(0.35)
+
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Displays available Job Hunter commands."""
