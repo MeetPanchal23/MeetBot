@@ -7,7 +7,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 import config
-from bot import create_bot_app, start_health_server
+from bot import run_resilient_polling, start_health_server
 
 logging.basicConfig(
     format="%(asctime)s - [%(levelname)s] - %(name)s: %(message)s",
@@ -32,13 +32,7 @@ def main():
 
     start_health_server()
     logger.info("Initializing MeetBot Personal Job Hunter Application...")
-    app = create_bot_app()
-
-    logger.info("MeetBot is online and polling. Press Ctrl+C to terminate.")
-    try:
-        app.run_polling(drop_pending_updates=False)
-    except (KeyboardInterrupt, SystemExit):
-        logger.info("MeetBot shut down gracefully.")
+    run_resilient_polling()
 
 
 if __name__ == "__main__":

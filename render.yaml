@@ -1,9 +1,10 @@
 services:
-  - type: worker
+  - type: web
     name: meetbot-job-hunter
     env: python
     region: oregon
     plan: free
+    healthCheckPath: /health
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
     envVars:

@@ -19,6 +19,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
+from telegram.error import BadRequest, Conflict, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -50,6 +51,9 @@ _SCAN_LOCK: Optional[asyncio.Lock] = None
 _SCAN_LOCK_LOOP: Optional[asyncio.AbstractEventLoop] = None
 _SCHEDULER_TASK: Optional[asyncio.Task] = None
 _CLEANER_TASK: Optional[asyncio.Task] = None
+_STARTED_AT: float = time.time()
+_LAST_SCAN_AT: float = 0.0
+_LAST_SCAN_STATUS: str = "initializing"
 
 
 def _get_scan_lock() -> asyncio.Lock:
@@ -183,10 +187,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pending = chat_cleaner.get_pending_telegram_jobs(limit=config.JOB_MAX_NOTIFY_PER_SCAN)
     if pending:
         for rec in pending:
-            delivered = await broadcast_job_alert(context.application, rec)
-            if delivered > 0:
-                chat_cleaner.mark_job_notified(rec["id"], telegram=True)
-                await asyncio.sleep(0.35)
+            try:
+                delivered = await broadcast_job_alert(context.application, rec)
+                if delivered > 0:
+                    chat_cleaner.mark_job_notified(rec["id"], telegram=True)
+                    await asyncio.sleep(0.35)
+            except Exception as e:
+                logger.warning(f"Pending job delivery note for job #{rec.get('id')}: {e}")
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -259,7 +266,11 @@ async def reverify_active_vacancies(
         with ThreadPoolExecutor(max_workers=6) as pool:
             return list(pool.map(_verify_one, due_jobs))
 
-    results = await asyncio.to_thread(_run_batch)
+    try:
+        results = await asyncio.wait_for(asyncio.to_thread(_run_batch), timeout=90.0)
+    except asyncio.TimeoutError:
+        logger.warning("Reverification batch timed out after 90s; continuing cycle.")
+        return summary
 
     for rec, vres in results:
         summary["checked"] += 1
@@ -398,10 +409,13 @@ async def execute_job_hunter_scan(
 
             # Step B: Discover new listings from connected sources
             profile = await asyncio.to_thread(resume_manager.get_candidate_profile)
-            listings, source_report = await asyncio.to_thread(
-                job_scraper.fetch_all_jobs_with_report,
-                enrich_internshala=True,
-                verify_links=False,  # Mandatory deep vacancy_verifier runs below
+            listings, source_report = await asyncio.wait_for(
+                asyncio.to_thread(
+                    job_scraper.fetch_all_jobs_with_report,
+                    enrich_internshala=True,
+                    verify_links=False,  # Mandatory deep vacancy_verifier runs below
+                ),
+                timeout=120.0,
             )
             stats["total_scraped"] = len(listings)
             stats["source_report"] = source_report
@@ -453,7 +467,14 @@ async def execute_job_hunter_scan(
                 with ThreadPoolExecutor(max_workers=6) as pool:
                     return list(pool.map(_one, items))
 
-            verified_unseen = await asyncio.to_thread(_verify_unseen, unseen_jobs) if unseen_jobs else []
+            try:
+                verified_unseen = (
+                    await asyncio.wait_for(asyncio.to_thread(_verify_unseen, unseen_jobs), timeout=120.0)
+                    if unseen_jobs else []
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Unseen job verification timed out after 120s; skipping unverified batch.")
+                verified_unseen = []
 
             open_to_notify = []
             for job, match_info, subject, body, vres in verified_unseen:
@@ -901,7 +922,10 @@ async def handle_user_text_message(update: Update, context: ContextTypes.DEFAULT
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles inline keyboard navigation."""
     query = update.callback_query
-    await query.answer()
+    try:
+        await query.answer()
+    except TelegramError as e:
+        logger.debug(f"Ignoring expired/invalid callback answer: {e}")
 
     data = query.data
     if data == "cmd_jobs":
@@ -955,6 +979,51 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(f"⏭️ Skipped job <code>#{job_id}</code>.", parse_mode=ParseMode.HTML)
 
 
+async def _send_text_resilient(
+    bot,
+    chat_id: int,
+    text: str,
+    reply_markup: InlineKeyboardMarkup = None,
+) -> bool:
+    """Sends a Telegram HTML message with RetryAfter backoff and plain-text truncation fallback."""
+    for attempt in range(2):
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+            return True
+        except RetryAfter as ra:
+            if attempt == 0:
+                wait_s = min(float(ra.retry_after) + 0.5, 30.0)
+                logger.warning(f"Telegram rate limit hit for {chat_id}; retrying in {wait_s:.1f}s")
+                await asyncio.sleep(wait_s)
+                continue
+            logger.error(f"Telegram rate limit persisted for {chat_id}: {ra}")
+            return False
+        except BadRequest as br:
+            logger.warning(f"Telegram BadRequest for {chat_id} ({br}); falling back to truncated text.")
+            try:
+                safe_plain = text[:4000]
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=safe_plain,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+                return True
+            except Exception as fallback_err:
+                logger.error(f"Fallback send failed for {chat_id}: {fallback_err}")
+                return False
+        except Exception as e:
+            logger.error(f"Failed to send message to {chat_id}: {e}")
+            return False
+    return False
+
+
 async def broadcast_job_alert(app: Application, job_rec: dict) -> int:
     """
     Sends a job notification to all registered subscribers.
@@ -985,22 +1054,15 @@ async def broadcast_job_alert(app: Application, job_rec: dict) -> int:
                 sent_photo = True
                 delivered += 1
                 logger.info(f"Job poster alert sent to {chat_id} (job #{job_rec.get('id')})")
+            except RetryAfter as ra:
+                await asyncio.sleep(min(float(ra.retry_after) + 0.5, 30.0))
             except Exception as pe:
                 logger.debug(f"Poster send fallback to text for job #{job_rec.get('id')}: {pe}")
 
         if not sent_photo:
-            try:
-                await app.bot.send_message(
-                    chat_id=chat_id,
-                    text=msg_html,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=reply_markup,
-                    disable_web_page_preview=True,
-                )
+            if await _send_text_resilient(app.bot, chat_id, msg_html, reply_markup=reply_markup):
                 delivered += 1
                 logger.info(f"Job alert sent to {chat_id} (job #{job_rec.get('id')})")
-            except Exception as e:
-                logger.error(f"Failed to send job alert to {chat_id}: {e}")
     return delivered
 
 
@@ -1012,18 +1074,9 @@ async def broadcast_message(app: Application, message: str, reply_markup: Inline
         return 0
     delivered = 0
     for chat_id in subscribers:
-        try:
-            await app.bot.send_message(
-                chat_id=chat_id,
-                text=message,
-                parse_mode=ParseMode.HTML,
-                reply_markup=reply_markup,
-                disable_web_page_preview=True,
-            )
+        if await _send_text_resilient(app.bot, chat_id, message, reply_markup=reply_markup):
             delivered += 1
             logger.info(f"Broadcast sent successfully to {chat_id}")
-        except Exception as e:
-            logger.error(f"Failed to send broadcast to {chat_id}: {e}")
     return delivered
 
 
@@ -1045,6 +1098,7 @@ async def job_hunter_watcher_loop(app: Application):
 
     cycle = 0
     while True:
+        global _LAST_SCAN_AT, _LAST_SCAN_STATUS
         cycle += 1
         ist_now = datetime.datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S IST")
         logger.info(f"[AUTO-SCHEDULER] Starting scheduled scan cycle #{cycle} at {ist_now}...")
@@ -1055,6 +1109,8 @@ async def job_hunter_watcher_loop(app: Application):
                 notify_telegram=True,
                 notify_email=True,
             )
+            _LAST_SCAN_AT = time.time()
+            _LAST_SCAN_STATUS = "error" if stats.get("error") else "ok"
             logger.info(
                 f"[AUTO-SCHEDULER] Cycle #{cycle} finished | Scraped: {stats.get('total_scraped', 0)} | "
                 f"New: {stats.get('new_saved', 0)} | TG: {stats.get('telegram_sent', 0)} | "
@@ -1064,6 +1120,8 @@ async def job_hunter_watcher_loop(app: Application):
             logger.info("Job Hunter scheduler loop cancelled cleanly.")
             raise
         except Exception as e:
+            _LAST_SCAN_AT = time.time()
+            _LAST_SCAN_STATUS = f"recovered: {e}"
             logger.error(f"[AUTO-SCHEDULER] Cycle #{cycle} error recovered: {e}", exc_info=True)
 
         await asyncio.sleep(interval)
@@ -1120,14 +1178,49 @@ async def post_init(app: Application):
         logger.warning(f"Could not update bot profile metadata: {e}")
 
 
+async def post_shutdown(app: Application):
+    """Cancels background scheduler and cleaner tasks cleanly on shutdown."""
+    global _SCHEDULER_TASK, _CLEANER_TASK
+    for task in (_SCHEDULER_TASK, _CLEANER_TASK):
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+    _SCHEDULER_TASK = None
+    _CLEANER_TASK = None
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Log errors from update handlers."""
+    """Log errors from update handlers without crashing polling."""
+    if isinstance(context.error, (NetworkError, TimedOut)):
+        logger.warning(f"Transient Telegram network issue: {context.error}")
+        return
+    if isinstance(context.error, Conflict):
+        logger.error(
+            "Telegram 409 Conflict detected: another bot instance is polling with the same token."
+        )
+        return
     logger.error("Exception while handling an update:", exc_info=context.error)
 
 
 def create_bot_app() -> Application:
-    """Builds and configures the Telegram Application instance."""
-    app = ApplicationBuilder().bot(TrackedBot(token=config.BOT_TOKEN)).post_init(post_init).build()
+    """Builds and configures the Telegram Application instance for 24/7 cloud polling."""
+    app = (
+        ApplicationBuilder()
+        .bot(TrackedBot(token=config.BOT_TOKEN))
+        .connect_timeout(15.0)
+        .read_timeout(30.0)
+        .write_timeout(30.0)
+        .pool_timeout(15.0)
+        .get_updates_connect_timeout(15.0)
+        .get_updates_read_timeout(30.0)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
 
     app.add_error_handler(error_handler)
     app.add_handler(MessageHandler(filters.ALL, incoming_message_tracker, block=False), group=-1)
@@ -1154,11 +1247,27 @@ def create_bot_app() -> Application:
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def _send_health_headers(self):
         self.send_response(200)
         self.send_header("Content-type", "application/json")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(b'{"status": "ok", "bot": "MeetBot Personal Job Hunter"}')
+
+    def do_GET(self):
+        import json as _json
+        self._send_health_headers()
+        payload = {
+            "status": "ok",
+            "bot": "MeetBot Personal Job Hunter",
+            "uptime_seconds": int(time.time() - _STARTED_AT),
+            "last_scan_at": int(_LAST_SCAN_AT),
+            "last_scan_status": _LAST_SCAN_STATUS,
+            "scheduler_alive": bool(_SCHEDULER_TASK and not _SCHEDULER_TASK.done()),
+        }
+        self.wfile.write(_json.dumps(payload).encode("utf-8"))
+
+    def do_HEAD(self):
+        self._send_health_headers()
 
     def log_message(self, format, *args):
         pass
@@ -1178,6 +1287,40 @@ def start_health_server():
             logger.warning(f"Health-check server note: {e}")
 
 
+def run_resilient_polling():
+    """Runs Telegram polling with automatic recovery on transient startup/network/deploy conflicts."""
+    backoff = 5
+    while True:
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_closed():
+                asyncio.set_event_loop(asyncio.new_event_loop())
+        except RuntimeError:
+            asyncio.set_event_loop(asyncio.new_event_loop())
+
+        app = create_bot_app()
+        try:
+            logger.info("MeetBot Personal Job Hunter online and polling 24/7.")
+            app.run_polling(
+                drop_pending_updates=False,
+                bootstrap_retries=-1,
+                timeout=20,
+                poll_interval=0.5,
+            )
+            break
+        except (KeyboardInterrupt, SystemExit):
+            logger.info("MeetBot shut down gracefully.")
+            break
+        except (Conflict, NetworkError, TimedOut) as e:
+            logger.warning(f"Polling interrupted ({e}); restarting in {backoff}s...")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+        except Exception as e:
+            logger.error(f"Unexpected polling failure ({e}); restarting in {backoff}s...", exc_info=True)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+
 def main():
     """Direct entrypoint for background workers and cloud services."""
     if not config.BOT_TOKEN or "your_bot_token" in config.BOT_TOKEN:
@@ -1186,13 +1329,7 @@ def main():
 
     start_health_server()
     logger.info("Initializing MeetBot Personal Job Hunter...")
-    app = create_bot_app()
-
-    logger.info("MeetBot Personal Job Hunter online and polling 24/7.")
-    try:
-        app.run_polling(drop_pending_updates=False)
-    except (KeyboardInterrupt, SystemExit):
-        logger.info("MeetBot shut down gracefully.")
+    run_resilient_polling()
 
 
 if __name__ == "__main__":

@@ -665,7 +665,10 @@ def fetch_weworkremotely_jobs() -> List[JobListing]:
         r = _request_with_retry(url, timeout=8)
         if not r or r.status_code != 200:
             continue
-        soup = BeautifulSoup(r.text, "xml")
+        try:
+            soup = BeautifulSoup(r.text, "xml")
+        except Exception:
+            soup = BeautifulSoup(r.text, "html.parser")
         for it in soup.find_all("item")[:25]:
             raw_title = _clean_text(it.title.text if it.title else "")
             if ":" in raw_title:
@@ -856,9 +859,11 @@ def fetch_all_jobs_with_report(
     source_report: Dict[str, Dict[str, Any]] = {}
     raw_batches: List[Tuple[str, List[JobListing]]] = []
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        future_map = {pool.submit(runner): src_name for src_name, runner in source_runners}
-        for fut in as_completed(future_map):
+    pool = ThreadPoolExecutor(max_workers=6)
+    future_map = {pool.submit(runner): src_name for src_name, runner in source_runners}
+    timed_out = False
+    try:
+        for fut in as_completed(future_map, timeout=60):
             src_name = future_map[fut]
             try:
                 batch = fut.result()
@@ -867,6 +872,15 @@ def fetch_all_jobs_with_report(
             except Exception as e:
                 logger.warning(f"Source '{src_name}' failed safely: {e}")
                 source_report[src_name] = {"status": "error", "count": 0, "error": str(e)}
+    except TimeoutError:
+        timed_out = True
+        for fut, src_name in future_map.items():
+            if src_name not in source_report:
+                fut.cancel()
+                logger.warning(f"Source '{src_name}' timed out after 60s.")
+                source_report[src_name] = {"status": "timeout", "count": 0, "error": "timeout"}
+    finally:
+        pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
     deduped_candidates: List[Tuple[str, JobListing]] = []
     for src_name, batch in raw_batches:
