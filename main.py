@@ -26,7 +26,8 @@ def main():
     ========================================================
     """)
 
-    if not config.BOT_TOKEN or "your_bot_token" in config.BOT_TOKEN:
+    tok_low = (config.BOT_TOKEN or "").lower()
+    if not tok_low or "your_bot_token" in tok_low or "your_telegram_bot_token" in tok_low:
         logger.error("BOT_TOKEN is missing or invalid in .env! Please set your Telegram bot token.")
         sys.exit(1)
 

@@ -18,6 +18,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.request import HTTPXRequest
 try:
     from telegram import InputProfilePhotoStatic
 except ImportError:  # pragma: no cover - fallback for older python-telegram-bot
@@ -1247,15 +1248,21 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 def create_bot_app() -> Application:
     """Builds and configures the Telegram Application instance for 24/7 cloud polling."""
+    bot_request = HTTPXRequest(
+        connect_timeout=15.0,
+        read_timeout=30.0,
+        write_timeout=30.0,
+        pool_timeout=15.0,
+    )
+    updates_request = HTTPXRequest(
+        connect_timeout=15.0,
+        read_timeout=30.0,
+        write_timeout=30.0,
+        pool_timeout=15.0,
+    )
     app = (
         ApplicationBuilder()
-        .bot(TrackedBot(token=config.BOT_TOKEN))
-        .connect_timeout(15.0)
-        .read_timeout(30.0)
-        .write_timeout(30.0)
-        .pool_timeout(15.0)
-        .get_updates_connect_timeout(15.0)
-        .get_updates_read_timeout(30.0)
+        .bot(TrackedBot(token=config.BOT_TOKEN, request=bot_request, get_updates_request=updates_request))
         .concurrent_updates(True)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
@@ -1363,7 +1370,8 @@ def run_resilient_polling():
 
 def main():
     """Direct entrypoint for background workers and cloud services."""
-    if not config.BOT_TOKEN or "your_bot_token" in config.BOT_TOKEN:
+    tok_low = (config.BOT_TOKEN or "").lower()
+    if not tok_low or "your_bot_token" in tok_low or "your_telegram_bot_token" in tok_low:
         logger.error("TELEGRAM_BOT_TOKEN is missing or invalid! Set it in environment variables.")
         sys.exit(1)
 
