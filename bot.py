@@ -18,6 +18,10 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+try:
+    from telegram import InputProfilePhotoStatic
+except ImportError:  # pragma: no cover - fallback for older python-telegram-bot
+    InputProfilePhotoStatic = None
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Conflict, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
@@ -172,6 +176,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📍 <b>Locations:</b> Ahmedabad, Gandhinagar, Remote &amp; Hybrid (India)\n"
         f"💻 <b>Track 1 (Full Stack / Software Dev):</b> Matched to your professional experience\n"
         f"🤖 <b>Track 2 (AI / ML):</b> Entry-level, internships, paid internships, freshers &amp; trainees\n"
+        f"🔴 <b>Red Priority Alerts:</b> MNC companies &amp; high-chance matches highlighted in red\n"
+        f"⏱️ <b>Auto-Scan:</b> Checks all platforms every 15 minutes (or sends a status update)\n"
         f"📧 <b>Email Notifications:</b> Sent to <code>{config.NOTIFICATION_EMAIL}</code> (drafts only)\n"
         f"📄 <b>Resume:</b> Loaded from <code>assets/Meet_Resume.pdf</code> — upload any PDF/DOCX here to update\n"
         f"⏳ <b>Auto-Clean:</b> Unpinned messages auto-disappear after 24h (pin any message to keep it)\n"
@@ -201,7 +207,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     help_text = (
         f"📋 <b>MEETBOT AUTOMATIC JOB HUNTER</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🤖 <i>Automatic scanning runs every 20 minutes (24/7, Asia/Kolkata) — no manual action required!</i>\n\n"
+        f"🤖 <i>Automatic scanning runs every 15 minutes (24/7, Asia/Kolkata) — no manual action required!</i>\n\n"
         f"<b>Optional Diagnostic &amp; Browse Commands:</b>\n"
         f"• <b>/start</b> — Register chat &amp; open dashboard\n"
         f"• <b>/force_scan</b> (or <b>/jobs</b>) — Optional manual scan &amp; source diagnostics\n"
@@ -554,7 +560,7 @@ async def execute_job_hunter_scan(
                         if sent_cnt > 0:
                             chat_cleaner.mark_job_notified(rec["id"], telegram=True)
                             stats["telegram_sent"] += 1
-                            await asyncio.sleep(0.35)
+                            await asyncio.sleep(0.6)
 
                 if notify_email:
                     bot_username = getattr(app.bot, "username", "") or ""
@@ -649,7 +655,7 @@ async def cmd_force_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📊 <b>Vacancy Lifecycle DB:</b> {db_stats['total']} total | "
         f"OPEN: {v_counts.get('OPEN', 0)} | CLOSED: {v_counts.get('CLOSED', 0)} | "
         f"EXPIRED: {v_counts.get('EXPIRED', 0)} | VERIFYING: {v_counts.get('UNDER_VERIFICATION', 0)}\n"
-        f"🤖 <i>Automatic scanner + vacancy verifier runs every 20 minutes independently.</i>\n"
+        f"🤖 <i>Automatic scanner + vacancy verifier runs every 15 minutes independently.</i>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
     await msg_target.reply_text(summary, parse_mode=ParseMode.HTML)
@@ -1083,14 +1089,15 @@ async def broadcast_message(app: Application, message: str, reply_markup: Inline
 async def job_hunter_watcher_loop(app: Application):
     """
     Fully automatic 24/7 background scheduler (Asia/Kolkata).
-    Runs immediately at startup and then repeats every 20 minutes (1200s):
+    Runs immediately at startup and then repeats every 15 minutes (900s):
     SCAN -> DISCOVER -> FILTER -> MATCH -> SAVE -> NOTIFY TELEGRAM -> NOTIFY GMAIL.
-    Silent when zero new matching jobs are discovered.
+    Sends a concise status update ('I am trying to find a job for you') when 0 new jobs are found.
     """
     tz = pytz.timezone(config.TIMEZONE)
     interval = max(60, int(config.JOB_SCAN_INTERVAL_SECONDS))
+    interval_min = max(1, interval // 60)
     logger.info(
-        f"💼 Automatic Job Hunter Scheduler started (Interval: {interval}s / {interval // 60} min, "
+        f"💼 Automatic Job Hunter Scheduler started (Interval: {interval}s / {interval_min} min, "
         f"TZ: {config.TIMEZONE}, Gmail: {config.NOTIFICATION_EMAIL})"
     )
     # Brief startup pause so Telegram application finishes initializing polling
@@ -1109,11 +1116,35 @@ async def job_hunter_watcher_loop(app: Application):
                 notify_telegram=True,
                 notify_email=True,
             )
+            sent_tg = int(stats.get("telegram_sent", 0))
+
+            # Deliver any queued verified OPEN jobs if > JOB_MAX_NOTIFY_PER_SCAN were discovered earlier
+            if sent_tg == 0 and not stats.get("skipped_overlap"):
+                pending = chat_cleaner.get_pending_telegram_jobs(limit=config.JOB_MAX_NOTIFY_PER_SCAN)
+                for rec in pending:
+                    try:
+                        delivered = await broadcast_job_alert(app, rec)
+                        if delivered > 0:
+                            chat_cleaner.mark_job_notified(rec["id"], telegram=True)
+                            sent_tg += 1
+                            await asyncio.sleep(0.6)
+                    except Exception as pend_err:
+                        logger.warning(f"Pending batch delivery note for job #{rec.get('id')}: {pend_err}")
+
+            # If still 0 new jobs sent in this 15-min cycle, notify Meet that scanning is actively running
+            if sent_tg == 0 and not stats.get("skipped_overlap"):
+                status_msg = (
+                    f"🔍 <b>I am trying to find a job for you...</b>\n"
+                    f"<i>Checked all platforms at {ist_now} — no new verified open roles right now. "
+                    f"Next scan in {interval_min} minutes.</i>"
+                )
+                await broadcast_message(app, status_msg)
+
             _LAST_SCAN_AT = time.time()
             _LAST_SCAN_STATUS = "error" if stats.get("error") else "ok"
             logger.info(
                 f"[AUTO-SCHEDULER] Cycle #{cycle} finished | Scraped: {stats.get('total_scraped', 0)} | "
-                f"New: {stats.get('new_saved', 0)} | TG: {stats.get('telegram_sent', 0)} | "
+                f"New: {stats.get('new_saved', 0)} | TG: {sent_tg} | "
                 f"Gmail: {stats.get('email_sent', False)}"
             )
         except asyncio.CancelledError:
@@ -1157,7 +1188,7 @@ async def post_init(app: Application):
         _SCHEDULER_TASK = asyncio.create_task(job_hunter_watcher_loop(app))
     if _CLEANER_TASK is None or _CLEANER_TASK.done():
         _CLEANER_TASK = asyncio.create_task(auto_delete_loop(app))
-    logger.info("MeetBot single-instance 20-min Job Hunter scheduler & auto-delete cleaner launched.")
+    logger.info("MeetBot single-instance 15-min Job Hunter scheduler & auto-delete cleaner launched.")
 
     try:
         await app.bot.set_my_name(name="MeetBot | Personal Job Hunter")
@@ -1170,12 +1201,21 @@ async def post_init(app: Application):
                 "• Locations: Ahmedabad, Gandhinagar, Remote & Hybrid (India)\n"
                 "• Track 1: Full Stack / Software Development (Professional)\n"
                 "• Track 2: AI / ML Entry-Level, Internships, Freshers & Trainees\n"
-                "• Personalized drafts sent to Telegram & panchalmeet548@gmail.com\n"
+                "• Red priority alerts for MNC companies & high-chance matches\n"
+                "• Auto-scans every 15 minutes; drafts sent to Telegram & panchalmeet548@gmail.com\n"
                 "• Auto-disappearing chat after 24 hours (pinned messages stay)"
             )
         )
     except Exception as e:
         logger.warning(f"Could not update bot profile metadata: {e}")
+
+    if InputProfilePhotoStatic is not None and config.BOT_AVATAR_FILE.exists():
+        try:
+            with open(config.BOT_AVATAR_FILE, "rb") as avatar_f:
+                await app.bot.set_my_profile_photo(photo=InputProfilePhotoStatic(avatar_f.read()))
+            logger.info("MeetBot Telegram profile photo updated from assets/meetbot_avatar.png.")
+        except Exception as photo_err:
+            logger.warning(f"Could not update bot profile photo: {photo_err}")
 
 
 async def post_shutdown(app: Application):

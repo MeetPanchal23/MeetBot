@@ -16,6 +16,7 @@ from typing import List, Dict, Any, Tuple, Optional
 
 import pytz
 import config
+import job_engine
 
 logger = logging.getLogger("EmailNotifier")
 
@@ -128,8 +129,26 @@ def _render_job_card_html(job: Dict[str, Any], bot_username: str = "") -> str:
         f'{deadline_row}'
     )
 
+    priority = job_engine.evaluate_priority_highlight(job)
+    is_red = priority["is_red_priority"]
+    card_bg = "#fee2e2" if is_red else "#ffffff"
+    card_border = "2px solid #dc2626" if is_red else "1px solid #e2e8f0"
+    preview_bg = "#fef2f2" if is_red else "#f8fafc"
+    draft_bg = "#ffffff" if is_red else "#f0f9ff"
+    draft_border = "4px solid #dc2626" if is_red else "3px solid #0284c7"
+
+    red_banner_html = ""
+    if is_red:
+        red_banner_html = (
+            f'<div style="background:#dc2626;color:#ffffff;padding:8px 12px;border-radius:6px;'
+            f'font-size:12px;font-weight:800;letter-spacing:0.3px;margin-bottom:12px;">'
+            f'&#128308; PRIORITY RED ALERT: {html.escape(priority["reason"])}'
+            f'</div>'
+        )
+
     return f"""
-    <div style="border:1px solid #e2e8f0;border-radius:10px;padding:18px;margin-bottom:18px;background:#ffffff;">
+    <div style="border:{card_border};border-radius:10px;padding:18px;margin-bottom:18px;background:{card_bg};">
+      {red_banner_html}
       <div style="margin-bottom:10px;">
         <span style="display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;background:{badge_bg};color:{badge_fg};">
           {track_label}
@@ -152,23 +171,23 @@ def _render_job_card_html(job: Dict[str, Any], bot_username: str = "") -> str:
         <tr>
           <td style="padding:6px 0;color:#475569;"><strong>Links:</strong></td>
           <td style="padding:6px 0;">
-            <a href="{apply_url}" style="display:inline-block;padding:6px 14px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:13px;">
+            <a href="{apply_url}" style="display:inline-block;padding:6px 14px;background:{'#b91c1c' if is_red else '#2563eb'};color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:13px;">
               Official Application Link
             </a>
             &nbsp;|&nbsp;
-            <a href="{original_url}" style="color:#2563eb;text-decoration:underline;font-size:13px;">Original Posting</a>
+            <a href="{original_url}" style="color:{'#991b1b' if is_red else '#2563eb'};text-decoration:underline;font-size:13px;">Original Posting</a>
             &nbsp;|&nbsp;
             {read_more_link}
           </td>
         </tr>
       </table>
 
-      <div style="margin-top:12px;padding:10px 12px;background:#f8fafc;border-radius:6px;font-size:13px;color:#334155;">
+      <div style="margin-top:12px;padding:10px 12px;background:{preview_bg};border-radius:6px;font-size:13px;color:#334155;">
         <strong>Job Description Preview:</strong> {desc_preview} ({read_more_link})
       </div>
 
-      <div style="margin-top:12px;padding:12px;background:#f0f9ff;border-left:3px solid #0284c7;border-radius:4px;">
-        <div style="font-size:12px;font-weight:700;color:#0c4a6e;margin-bottom:6px;">
+      <div style="margin-top:12px;padding:12px;background:{draft_bg};border-left:{draft_border};border-radius:4px;">
+        <div style="font-size:12px;font-weight:700;color:{'#991b1b' if is_red else '#0c4a6e'};margin-bottom:6px;">
           READY-TO-USE APPLICATION EMAIL DRAFT (NOT SENT AUTOMATICALLY)
         </div>
         <div style="font-size:13px;color:#0f172a;margin-bottom:6px;"><strong>Subject:</strong> {draft_subject}</div>
@@ -194,9 +213,11 @@ def build_job_digest_email(
     """
     fs_count = sum(1 for j in jobs if j.get("track") == "full_stack")
     ai_count = sum(1 for j in jobs if j.get("track") == "ai_ml")
+    red_count = sum(1 for j in jobs if job_engine.evaluate_priority_highlight(j)["is_red_priority"])
+    priority_tag = f"🔴 Priority: {red_count} | " if red_count > 0 else ""
     subject = (
         f"MeetBot Job Alert: {len(jobs)} Match(es) "
-        f"[Full Stack: {fs_count} | AI/ML: {ai_count}]"
+        f"[{priority_tag}Full Stack: {fs_count} | AI/ML: {ai_count}]"
     )
 
     cards_html = "\n".join(_render_job_card_html(j, bot_username=bot_username) for j in jobs)

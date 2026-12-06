@@ -48,8 +48,9 @@ SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "")
 SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "true").lower() in ("1", "true", "yes")
 
-# Secure Persistent Resume Storage (never exposed via HTTP)
+# Secure Persistent Resume & Bot Asset Storage (never exposed via HTTP)
 DEFAULT_RESUME_ASSET = Path(__file__).parent / "assets" / "Meet_Resume.pdf"
+BOT_AVATAR_FILE = Path(__file__).parent / "assets" / "meetbot_avatar.png"
 resume_dir_env = os.environ.get("RESUME_STORAGE_DIR")
 if resume_dir_env:
     RESUME_STORAGE_DIR = Path(resume_dir_env)
@@ -57,10 +58,11 @@ else:
     RESUME_STORAGE_DIR = DB_FILE.parent / "private_resumes"
 
 # Job Hunter Schedule & Location Preferences
-JOB_SCAN_INTERVAL_SECONDS = int(os.getenv("JOB_SCAN_INTERVAL_SECONDS", "1200"))  # 20 minutes
+JOB_SCAN_INTERVAL_SECONDS = int(os.getenv("JOB_SCAN_INTERVAL_SECONDS", "900"))  # 15 minutes
 JOB_VERIFY_LINKS = os.getenv("JOB_VERIFY_LINKS", "true").lower() in ("1", "true", "yes")
 JOB_RETRY_ATTEMPTS = int(os.getenv("JOB_RETRY_ATTEMPTS", "2"))
 JOB_MAX_NOTIFY_PER_SCAN = int(os.getenv("JOB_MAX_NOTIFY_PER_SCAN", "15"))
+HIGH_CHANCE_MATCH_SCORE = int(os.getenv("HIGH_CHANCE_MATCH_SCORE", "80"))
 VACANCY_REVERIFY_AGE_SECONDS = int(os.getenv("VACANCY_REVERIFY_AGE_SECONDS", "900"))
 VACANCY_CLOSED_RECHECK_SECONDS = int(os.getenv("VACANCY_CLOSED_RECHECK_SECONDS", "21600"))
 VACANCY_MAX_REVERIFY_PER_CYCLE = int(os.getenv("VACANCY_MAX_REVERIFY_PER_CYCLE", "35"))

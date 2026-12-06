@@ -105,13 +105,24 @@ SENIOR_WORD_REGEX = re.compile(r"\b(vp|sr|iii|iv|staff)\b", re.IGNORECASE)
 def _is_senior_title(title_low: str) -> bool:
     return any(sen in title_low for sen in SENIOR_TITLE_EXCLUSIONS) or bool(SENIOR_WORD_REGEX.search(title_low))
 
-# ATS boards verified live
+# ATS boards verified live (including global MNC & major tech employers)
 GREENHOUSE_BOARDS = [
     ("GitLab", "gitlab"),
     ("Razorpay", "razorpaysoftwareprivatelimited"),
     ("Groww", "groww"),
     ("Elastic", "elastic"),
     ("Canonical", "canonical"),
+    ("MongoDB", "mongodb"),
+    ("Cloudflare", "cloudflare"),
+    ("Databricks", "databricks"),
+    ("Stripe", "stripe"),
+    ("Twilio", "twilio"),
+    ("Airbnb", "airbnb"),
+    ("Datadog", "datadog"),
+    ("Coinbase", "coinbase"),
+    ("Figma", "figma"),
+    ("Zscaler", "zscaler"),
+    ("Rubrik", "rubrik"),
 ]
 
 LEVER_BOARDS = [
@@ -119,6 +130,8 @@ LEVER_BOARDS = [
     ("CRED", "cred"),
     ("Paytm", "paytm"),
     ("Zeta", "zeta"),
+    ("Spotify", "spotify"),
+    ("Palantir", "palantir"),
 ]
 
 
@@ -465,32 +478,40 @@ def fetch_internshala_listings(enrich_details: bool = True, max_per_feed: int = 
 # SOURCE 2: GREENHOUSE OFFICIAL PUBLIC BOARDS API
 # =======================================================
 
+def _fetch_single_greenhouse_board(board_tuple: Tuple[str, str]) -> List[JobListing]:
+    company_name, board_token = board_tuple
+    board_results: List[JobListing] = []
+    url = f"https://boards-api.greenhouse.io/v1/boards/{board_token}/jobs?content=true"
+    r = _request_with_retry(url, timeout=8)
+    if not r or r.status_code != 200:
+        return board_results
+    for item in r.json().get("jobs", []):
+        loc_name = _clean_text((item.get("location") or {}).get("name", ""))
+        content_html = item.get("content", "")
+        desc_text = _clean_text(BeautifulSoup(content_html, "html.parser").get_text(" ", strip=True))[:1800]
+        abs_url = item.get("absolute_url", "")
+        job = JobListing(
+            title=_clean_text(item.get("title", "")),
+            company=company_name,
+            location=loc_name or "Remote",
+            description=desc_text,
+            apply_url=abs_url,
+            original_url=abs_url,
+            source=f"Greenhouse ({company_name})",
+            platform_job_id=str(item.get("id", "")),
+            posted_date=(item.get("updated_at") or "")[:10],
+        )
+        filtered = classify_and_filter_job(job)
+        if filtered:
+            board_results.append(filtered)
+    return board_results
+
+
 def fetch_greenhouse_jobs() -> List[JobListing]:
     results: List[JobListing] = []
-    for company_name, board_token in GREENHOUSE_BOARDS:
-        url = f"https://boards-api.greenhouse.io/v1/boards/{board_token}/jobs?content=true"
-        r = _request_with_retry(url, timeout=8)
-        if not r or r.status_code != 200:
-            continue
-        for item in r.json().get("jobs", []):
-            loc_name = _clean_text((item.get("location") or {}).get("name", ""))
-            content_html = item.get("content", "")
-            desc_text = _clean_text(BeautifulSoup(content_html, "html.parser").get_text(" ", strip=True))[:1800]
-            abs_url = item.get("absolute_url", "")
-            job = JobListing(
-                title=_clean_text(item.get("title", "")),
-                company=company_name,
-                location=loc_name or "Remote",
-                description=desc_text,
-                apply_url=abs_url,
-                original_url=abs_url,
-                source=f"Greenhouse ({company_name})",
-                platform_job_id=str(item.get("id", "")),
-                posted_date=(item.get("updated_at") or "")[:10],
-            )
-            filtered = classify_and_filter_job(job)
-            if filtered:
-                results.append(filtered)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for batch in pool.map(_fetch_single_greenhouse_board, GREENHOUSE_BOARDS):
+            results.extend(batch)
     return results
 
 
@@ -498,42 +519,50 @@ def fetch_greenhouse_jobs() -> List[JobListing]:
 # SOURCE 3: LEVER OFFICIAL PUBLIC POSTINGS API
 # =======================================================
 
+def _fetch_single_lever_board(board_tuple: Tuple[str, str]) -> List[JobListing]:
+    company_name, slug = board_tuple
+    board_results: List[JobListing] = []
+    url = f"https://api.lever.co/v0/postings/{slug}?mode=json"
+    r = _request_with_retry(url, timeout=8)
+    if not r or r.status_code != 200:
+        return board_results
+    payload = r.json()
+    if not isinstance(payload, list):
+        return board_results
+    for item in payload:
+        cats = item.get("categories") or {}
+        loc_name = _clean_text(cats.get("location") or "")
+        workplace = _clean_text(item.get("workplaceType") or "")
+        if workplace.lower() in ("remote", "hybrid") and workplace.lower() not in loc_name.lower():
+            loc_name = f"{loc_name} ({workplace})".strip() if loc_name else workplace
+        desc_text = _clean_text(item.get("descriptionPlain") or item.get("additionalPlain") or "")[:1800]
+        hosted = item.get("hostedUrl") or ""
+        apply_u = item.get("applyUrl") or hosted
+        created_ms = item.get("createdAt")
+        posted = time.strftime("%Y-%m-%d", time.gmtime(created_ms / 1000)) if created_ms else ""
+        job = JobListing(
+            title=_clean_text(item.get("text", "")),
+            company=company_name,
+            location=loc_name,
+            description=desc_text,
+            apply_url=apply_u,
+            original_url=hosted or apply_u,
+            source=f"Lever ({company_name})",
+            platform_job_id=str(item.get("id", "")),
+            posted_date=posted,
+            raw_tags=[t for t in (cats.get("team"), cats.get("department")) if t],
+        )
+        filtered = classify_and_filter_job(job)
+        if filtered:
+            board_results.append(filtered)
+    return board_results
+
+
 def fetch_lever_jobs() -> List[JobListing]:
     results: List[JobListing] = []
-    for company_name, slug in LEVER_BOARDS:
-        url = f"https://api.lever.co/v0/postings/{slug}?mode=json"
-        r = _request_with_retry(url, timeout=8)
-        if not r or r.status_code != 200:
-            continue
-        payload = r.json()
-        if not isinstance(payload, list):
-            continue
-        for item in payload:
-            cats = item.get("categories") or {}
-            loc_name = _clean_text(cats.get("location") or "")
-            workplace = _clean_text(item.get("workplaceType") or "")
-            if workplace.lower() in ("remote", "hybrid") and workplace.lower() not in loc_name.lower():
-                loc_name = f"{loc_name} ({workplace})".strip() if loc_name else workplace
-            desc_text = _clean_text(item.get("descriptionPlain") or item.get("additionalPlain") or "")[:1800]
-            hosted = item.get("hostedUrl") or ""
-            apply_u = item.get("applyUrl") or hosted
-            created_ms = item.get("createdAt")
-            posted = time.strftime("%Y-%m-%d", time.gmtime(created_ms / 1000)) if created_ms else ""
-            job = JobListing(
-                title=_clean_text(item.get("text", "")),
-                company=company_name,
-                location=loc_name,
-                description=desc_text,
-                apply_url=apply_u,
-                original_url=hosted or apply_u,
-                source=f"Lever ({company_name})",
-                platform_job_id=str(item.get("id", "")),
-                posted_date=posted,
-                raw_tags=[t for t in (cats.get("team"), cats.get("department")) if t],
-            )
-            filtered = classify_and_filter_job(job)
-            if filtered:
-                results.append(filtered)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for batch in pool.map(_fetch_single_lever_board, LEVER_BOARDS):
+            results.extend(batch)
     return results
 
 

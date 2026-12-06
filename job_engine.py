@@ -34,6 +34,77 @@ AIML_SKILL_CATALOG = [
     "Hugging Face", "Data Science", "Prompt Engineering", "SQL", "FastAPI"
 ]
 
+# Known MNC & global enterprise tech employers (matched cleanly by word boundaries)
+MNC_COMPANY_PATTERNS = [
+    "tata consultancy", "tcs", "infosys", "wipro", "hcl", "hcltech", "tech mahindra",
+    "cognizant", "accenture", "capgemini", "ibm", "microsoft", "google", "amazon",
+    "aws", "meta", "apple", "oracle", "sap", "cisco", "adobe", "salesforce",
+    "intel", "nvidia", "qualcomm", "amd", "dell", "hewlett packard", "hp", "hpe",
+    "vmware", "broadcom", "servicenow", "workday", "atlassian", "intuit", "paypal",
+    "visa", "mastercard", "jpmorgan", "jp morgan", "goldman sachs", "morgan stanley",
+    "barclays", "citibank", "citi", "deutsche bank", "siemens", "bosch", "honeywell",
+    "philips", "samsung", "lg", "sony", "deloitte", "ey", "ernst & young", "pwc",
+    "kpmg", "zoho", "freshworks", "postman", "browserstack", "gitlab", "elastic",
+    "canonical", "mongodb", "cloudflare", "databricks", "snowflake", "stripe",
+    "twilio", "uber", "airbnb", "netflix", "spotify", "zscaler", "crowdstrike",
+    "palo alto networks", "fortinet", "juniper", "netapp", "red hat", "redhat",
+    "thoughtworks", "persistent", "ltimindtree", "l&t infotech", "mphasis", "coforge",
+    "hexaware", "mindtree", "cyient", "birlasoft", "zensar", "kpit", "tata elxsi",
+    "einfochips", "arrow electronics", "datadog", "coinbase", "figma", "rubrik",
+    "palantir", "meesho", "paytm", "razorpay", "phonepe", "flipkart", "swiggy",
+    "zomato", "cred", "groww", "zeta", "epam", "luxoft", "publicis sapient",
+    "rakuten", "paypal", "expedia", "booking.com", "thomson reuters", "ge healthcare"
+]
+_MNC_REGEX = re.compile(
+    r"(?<![a-z0-9])(?:" + "|".join(re.escape(p) for p in MNC_COMPANY_PATTERNS) + r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def is_mnc_company(company_name: str, description: str = "") -> bool:
+    """Returns True when the hiring company is a recognized MNC or global enterprise."""
+    comp = (company_name or "").strip()
+    if comp and _MNC_REGEX.search(comp):
+        return True
+    desc_head = (description or "")[:300].lower()
+    if any(tok in desc_head for tok in ("fortune 500", "multinational", "global mnc")):
+        return True
+    return False
+
+
+def evaluate_priority_highlight(job_record: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Determines whether a job should receive a RED priority highlight in email & Telegram:
+    1) Recognized MNC / global enterprise hiring, OR
+    2) High selection chance for Meet based on resume match score, matched skills & local city fit.
+    """
+    company = job_record.get("company", "") or ""
+    description = job_record.get("description", "") or ""
+    match_score = int(job_record.get("match_score") or 0)
+    matched_skills = job_record.get("matched_skills") or []
+    location = (job_record.get("location") or "").lower()
+    is_local = any(city in location for city in ("ahmedabad", "gandhinagar"))
+
+    is_mnc = is_mnc_company(company, description)
+    is_high_chance = (
+        match_score >= config.HIGH_CHANCE_MATCH_SCORE
+        or (len(matched_skills) >= 3 and match_score >= 75)
+        or (is_local and match_score >= 72)
+    )
+    badges: List[str] = []
+    if is_mnc:
+        badges.append("MNC COMPANY")
+    if is_high_chance:
+        badges.append(f"HIGH CHANCE ({match_score}% Match)")
+
+    return {
+        "is_mnc": is_mnc,
+        "is_high_chance": is_high_chance,
+        "is_red_priority": is_mnc or is_high_chance,
+        "badges": badges,
+        "reason": " • ".join(badges),
+    }
+
 
 def _normalize_candidate_skills(profile: Dict[str, Any]) -> List[str]:
     """Combines extracted resume skills with canonical aliases for accurate matching."""
@@ -235,7 +306,7 @@ def _fmt_ist(ts: Any) -> str:
 
 
 def format_telegram_job_alert(job_record: Dict[str, Any]) -> str:
-    """Formats a concise Telegram job notification including lifecycle & freshness dates."""
+    """Formats a concise Telegram job notification including lifecycle, freshness & RED priority alerts."""
     track = job_record.get("track", "full_stack")
     track_tag = "Category B — AI / ML (Entry-Level / Intern)" if track == "ai_ml" else "Category A — Full Stack / Software Dev"
     req_list = job_record.get("required_skills") or job_record.get("matched_skills") or []
@@ -247,13 +318,23 @@ def format_telegram_job_alert(job_record: Dict[str, Any]) -> str:
     v_status = job_record.get("vacancy_status", "OPEN")
     deadline_line = f"<b>Deadline:</b> {html.escape(deadline)}\n" if deadline else ""
     apply_url = html.escape(job_record.get("apply_url", ""))
+    priority = evaluate_priority_highlight(job_record)
+
+    priority_banner = ""
+    header_icon = "🚀"
+    if priority["is_red_priority"]:
+        header_icon = "🔴"
+        priority_banner = (
+            f"🟥🟥🟥 <b>RED PRIORITY: {html.escape(priority['reason'])}</b> 🟥🟥🟥\n"
+        )
 
     extra_ai = ""
     if track == "ai_ml" and job_record.get("training_notes"):
         extra_ai = f"<b>AI/ML Note:</b> {html.escape(job_record.get('training_notes', ''))}\n"
 
     return (
-        f"🚀 <b>NEW JOB FOUND!</b>\n"
+        f"{priority_banner}"
+        f"{header_icon} <b>NEW JOB FOUND!</b>\n"
         f"<i>{track_tag}</i>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Company:</b> {html.escape(job_record.get('company', ''))}\n"
@@ -321,10 +402,17 @@ def format_telegram_job_detail(job_record: Dict[str, Any]) -> str:
     desc = (job_record.get("description") or "No extended description extracted from source.").strip()
     if len(desc) > 900:
         desc = desc[:897] + "..."
+    priority = evaluate_priority_highlight(job_record)
+    priority_line = (
+        f"🟥 <b>Priority Highlight:</b> 🔴 <b>{html.escape(priority['reason'])}</b>\n"
+        if priority["is_red_priority"]
+        else ""
+    )
 
     return (
         f"📋 <b>JOB DETAILS &amp; FULL DRAFT (#{job_record.get('id', '')})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"{priority_line}"
         f"🏷️ <b>Track:</b> {track_label}\n"
         f"🏢 <b>Company:</b> {html.escape(job_record.get('company', ''))}\n"
         f"💼 <b>Position:</b> {html.escape(job_record.get('title', ''))}\n"
