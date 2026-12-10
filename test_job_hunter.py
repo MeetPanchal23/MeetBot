@@ -84,6 +84,20 @@ class TestJobHunterSystem(unittest.TestCase):
         self.assertFalse(job_scraper.matches_location_preference("Pune")[0])
         self.assertFalse(job_scraper.matches_location_preference("Remote (US Only)")[0])
         self.assertFalse(job_scraper.matches_location_preference("Remote, Canada; Remote, United States")[0])
+        self.assertFalse(job_scraper.matches_location_preference("New York, NY (hybrid)")[0])
+        self.assertFalse(job_scraper.matches_location_preference("Hybrid - San Francisco, CA")[0])
+        self.assertFalse(job_scraper.matches_location_preference("Hybrid")[0])
+        self.assertFalse(job_scraper.matches_location_preference("Remote (Jordan)")[0])
+        self.assertFalse(job_scraper.matches_location_preference("Remote, Israel")[0])
+        self.assertFalse(job_scraper.matches_location_preference("Remote, AMER")[0])
+        self.assertFalse(
+            job_scraper.matches_location_preference(
+                "Remote (Anywhere)",
+                title="Python Developer",
+                description="Must reside in the United States. US only.",
+            )[0]
+        )
+        self.assertTrue(job_scraper.matches_location_preference("Sanand, Gujarat")[0])
 
     def test_09_and_10_dual_track_separation_and_eligibility(self):
         # Test 10: Track 1 Professional Full Stack in Ahmedabad
@@ -176,7 +190,7 @@ class TestJobHunterSystem(unittest.TestCase):
         self.assertIn("SAVE JOB", labels)
 
     def test_01_to_07_scheduler_startup_auto_scan_silent_empty_and_restart_dedup(self):
-        self.assertEqual(config.JOB_SCAN_INTERVAL_SECONDS, 1200)  # 20 minutes
+        self.assertEqual(config.JOB_SCAN_INTERVAL_SECONDS, 900)  # 15 minutes
 
         sample_job = job_scraper.classify_and_filter_job(
             job_scraper.JobListing(
@@ -287,6 +301,73 @@ class TestJobHunterSystem(unittest.TestCase):
             self.assertEqual(len(logs), 3)
 
         asyncio.run(run_flow())
+
+    def test_company_cooldown_blocks_same_company_repeat_and_rotates_funny_messages(self):
+        job_a = job_scraper.classify_and_filter_job(
+            job_scraper.JobListing(
+                title="Full Stack Developer",
+                company="Red Technology Pvt. Ltd.",
+                location="Ahmedabad",
+                description="React, Python, SQL",
+                apply_url="https://example.com/red/fs?utm_source=portal",
+                original_url="https://example.com/red/fs?utm_source=portal",
+                source="Internshala Jobs",
+                platform_job_id="RED-1",
+            )
+        )
+        job_b_same_company = job_scraper.classify_and_filter_job(
+            job_scraper.JobListing(
+                title="Python Backend Developer",
+                company="Red Technology",
+                location="Ahmedabad",
+                description="Python, Django, SQL",
+                apply_url="https://example.com/red/py?utm_source=portal2",
+                original_url="https://example.com/red/py?utm_source=portal2",
+                source="Internshala Jobs",
+                platform_job_id="RED-2",
+            )
+        )
+
+        async def run_cooldown():
+            app = MagicMock()
+            app.bot = MagicMock()
+            app.bot.username = "MeetTestBot"
+            app.bot.send_photo = AsyncMock(return_value=True)
+            app.bot.send_message = AsyncMock(return_value=True)
+
+            open_vres = vacancy_verifier.VacancyVerificationResult(
+                vacancy_status=vacancy_verifier.STATUS_OPEN,
+                is_accepting_applications=True,
+                http_status=200,
+                confidence=0.95,
+                evidence="Verified open",
+            )
+
+            with patch.object(config, "get_subscribers", return_value={12345}), \
+                 patch.object(config, "COMPANY_COOLDOWN_HOURS", 24.0), \
+                 patch("job_scraper.fetch_all_jobs_with_report", return_value=([job_a, job_b_same_company], {"Internshala": {"status": "ok", "count": 2}})), \
+                 patch("vacancy_verifier.verify_vacancy_status", return_value=open_vres):
+                stats1 = await bot.execute_job_hunter_scan(app, trigger_mode="cycle_1", notify_telegram=True, notify_email=False)
+                # Only 1 job sent for Red Technology within cooldown window
+                self.assertEqual(stats1["telegram_sent"], 1)
+                self.assertEqual(len(chat_cleaner.get_pending_telegram_jobs()), 0)
+
+            app.bot.send_message.reset_mock()
+            # Same URL with different query param is also caught by normalized URL dedup
+            self.assertTrue(
+                chat_cleaner.is_job_seen(
+                    "different-uid",
+                    apply_url="https://example.com/red/fs?utm_source=different",
+                )
+            )
+
+            # Empty scan messages rotate cleanly across cycles
+            m1 = bot._build_empty_scan_status_message("2026-12-10 12:00 IST", 15, 1)
+            m2 = bot._build_empty_scan_status_message("2026-12-10 12:15 IST", 15, 2)
+            self.assertNotEqual(m1, m2)
+            self.assertIn("15 min", m1)
+
+        asyncio.run(run_cooldown())
 
 
 if __name__ == "__main__":

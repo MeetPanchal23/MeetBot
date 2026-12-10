@@ -20,6 +20,8 @@ services:
         value: chat_history.db
       - key: JOB_SCAN_INTERVAL_SECONDS
         value: "900"
+      - key: COMPANY_COOLDOWN_HOURS
+        value: "24"
       - key: JOB_VERIFY_LINKS
         value: "true"
       - key: NOTIFICATION_EMAIL

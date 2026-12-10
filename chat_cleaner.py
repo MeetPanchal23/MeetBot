@@ -1,3 +1,4 @@
+import re
 import time
 import json
 import datetime
@@ -83,6 +84,7 @@ def init_db():
                 draft_body TEXT DEFAULT '',
                 notified_telegram INTEGER NOT NULL DEFAULT 0,
                 notified_email INTEGER NOT NULL DEFAULT 0,
+                notified_at REAL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'new',
                 discovered_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
@@ -123,6 +125,7 @@ def init_db():
             ("last_notified_status", "TEXT DEFAULT ''"),
             ("status_change_notified_at", "REAL DEFAULT 0"),
             ("merged_sources", "TEXT DEFAULT '[]'"),
+            ("notified_at", "REAL DEFAULT 0"),
         ):
             if col_name not in existing_cols:
                 cursor.execute(f"ALTER TABLE jobs_seen ADD COLUMN {col_name} {col_def};")
@@ -495,10 +498,37 @@ def _normalize_url_key(url: str) -> str:
         path, qs = base.split("?", 1)
         kept = [
             p for p in qs.split("&")
-            if p and not p.lower().startswith(("utm_", "ref=", "trk=", "source=", "gh_src="))
+            if p and not p.lower().startswith(("utm_", "ref=", "trk=", "source=", "gh_src=", "lever-"))
         ]
         base = f"{path}?{'&'.join(kept)}" if kept else path
     return base.rstrip("/").lower()
+
+
+def normalize_company_key(company: str) -> str:
+    """Normalizes company names so legal suffixes or punctuation don't bypass dedup/cooldown."""
+    s = re.sub(r"[^a-z0-9\s]", " ", (company or "").lower())
+    s = re.sub(r"\s+", " ", s).strip()
+    suffixes = (
+        "private limited", "pvt ltd", "pvt limited", "limited",
+        "ltd", "llp", "inc", "corp", "corporation", "llc",
+    )
+    changed = True
+    while changed and s:
+        changed = False
+        for suf in suffixes:
+            if s.endswith(" " + suf):
+                s = s[: -(len(suf) + 1)].strip()
+                changed = True
+    return s
+
+
+def _normalize_title_key(title: str) -> str:
+    """Normalizes job titles by stripping trailing location tags/noise for cross-portal dedup."""
+    s = (title or "").lower().strip()
+    s = re.sub(r"\s*[\(\[]\s*(?:remote|hybrid|ahmedabad|gandhinagar|india|wfh)\s*[\)\]]\s*$", "", s)
+    s = re.sub(r"\s+[-–|]\s+(?:ahmedabad|gandhinagar|remote|hybrid|india)\s*$", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
 def _find_duplicate_job_id(
@@ -515,7 +545,7 @@ def _find_duplicate_job_id(
     Strict multi-key persistent duplicate check using:
     1) job_uid
     2) (source, platform_job_id)
-    3) normalized apply_url / original_url
+    3) normalized apply_url / original_url (tracking params stripped on both sides)
     4) normalized (company, title)
     """
     cursor.execute("SELECT id FROM jobs_seen WHERE job_uid = ? LIMIT 1;", (job_uid,))
@@ -532,8 +562,10 @@ def _find_duplicate_job_id(
         if row:
             return int(row["id"])
 
-    for u in (_normalize_url_key(apply_url), _normalize_url_key(original_url)):
-        if u:
+    url_keys = {u for u in (_normalize_url_key(apply_url), _normalize_url_key(original_url)) if u}
+    if url_keys:
+        # Check exact base first, then compare stripped query-string URLs across recent rows
+        for u in url_keys:
             cursor.execute(
                 "SELECT id FROM jobs_seen WHERE lower(rtrim(apply_url, '/')) = ? OR lower(rtrim(original_url, '/')) = ? LIMIT 1;",
                 (u, u),
@@ -541,8 +573,17 @@ def _find_duplicate_job_id(
             row = cursor.fetchone()
             if row:
                 return int(row["id"])
+        cursor.execute("SELECT id, apply_url, original_url FROM jobs_seen;")
+        for r in cursor.fetchall():
+            if (
+                _normalize_url_key(r["apply_url"]) in url_keys
+                or _normalize_url_key(r["original_url"]) in url_keys
+            ):
+                return int(r["id"])
 
-    if company and title:
+    comp_key = normalize_company_key(company)
+    title_key = _normalize_title_key(title)
+    if comp_key and title_key:
         cursor.execute(
             "SELECT id FROM jobs_seen WHERE lower(trim(company)) = ? AND lower(trim(title)) = ? LIMIT 1;",
             (company.lower().strip(), title.lower().strip()),
@@ -550,6 +591,14 @@ def _find_duplicate_job_id(
         row = cursor.fetchone()
         if row:
             return int(row["id"])
+
+        cursor.execute("SELECT id, company, title FROM jobs_seen;")
+        for r in cursor.fetchall():
+            if (
+                normalize_company_key(r["company"]) == comp_key
+                and _normalize_title_key(r["title"]) == title_key
+            ):
+                return int(r["id"])
 
     return None
 
@@ -802,10 +851,46 @@ def get_recent_jobs(track: Optional[str] = None, limit: int = 10, open_only: boo
         conn.close()
 
 
-def get_pending_telegram_jobs(limit: int = 15) -> List[Dict[str, Any]]:
-    """Returns verified OPEN jobs saved while no Telegram subscriber was registered yet."""
+def get_recently_notified_companies(cooldown_hours: Optional[float] = None) -> set:
+    """Returns normalized company keys notified to Telegram within the cooldown window."""
+    if cooldown_hours is None:
+        cooldown_hours = float(getattr(config, "COMPANY_COOLDOWN_HOURS", 24))
+    if cooldown_hours <= 0:
+        return set()
+    cutoff = time.time() - (cooldown_hours * 3600.0)
     conn = get_connection()
     try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT company FROM jobs_seen
+            WHERE notified_telegram = 1
+              AND COALESCE(NULLIF(notified_at, 0), updated_at, discovered_at) >= ?;
+        """, (cutoff,))
+        return {normalize_company_key(r["company"]) for r in cursor.fetchall() if r["company"]}
+    except Exception as e:
+        logger.error(f"Error querying recently notified companies: {e}")
+        return set()
+    finally:
+        conn.close()
+
+
+def was_company_notified_recently(company: str, cooldown_hours: Optional[float] = None) -> bool:
+    """Returns True if this company already received a Telegram job alert within cooldown_hours."""
+    key = normalize_company_key(company)
+    if not key:
+        return False
+    return key in get_recently_notified_companies(cooldown_hours=cooldown_hours)
+
+
+def get_pending_telegram_jobs(limit: int = 15) -> List[Dict[str, Any]]:
+    """
+    Returns verified OPEN jobs saved while no Telegram subscriber was registered yet,
+    filtering out companies already notified within COMPANY_COOLDOWN_HOURS and keeping
+    at most one pending alert per company.
+    """
+    conn = get_connection()
+    try:
+        recent_companies = get_recently_notified_companies()
         cursor = conn.cursor()
         cursor.execute("""
             SELECT * FROM jobs_seen
@@ -813,10 +898,30 @@ def get_pending_telegram_jobs(limit: int = 15) -> List[Dict[str, Any]]:
               AND status = 'new'
               AND vacancy_status = 'OPEN'
               AND is_accepting_applications = 1
-            ORDER BY first_posted_at DESC, match_score DESC, discovered_at DESC
+            ORDER BY
+                CASE
+                    WHEN lower(location) LIKE '%ahmedabad%' OR lower(location) LIKE '%gandhinagar%' OR lower(location) LIKE '%sanand%' OR lower(location) LIKE '%gift city%' THEN 0
+                    WHEN lower(location) LIKE '%india%' THEN 1
+                    ELSE 2
+                END,
+                first_posted_at DESC,
+                match_score DESC,
+                discovered_at DESC
             LIMIT ?;
-        """, (limit,))
-        return [_deserialize_job_row(r) for r in cursor.fetchall()]
+        """, (max(limit * 4, 40),))
+        picked: List[Dict[str, Any]] = []
+        seen_companies = set(recent_companies)
+        for r in cursor.fetchall():
+            rec = _deserialize_job_row(r)
+            comp_key = normalize_company_key(rec.get("company", ""))
+            if comp_key and comp_key in seen_companies:
+                continue
+            if comp_key:
+                seen_companies.add(comp_key)
+            picked.append(rec)
+            if len(picked) >= limit:
+                break
+        return picked
     except Exception as e:
         logger.error(f"Error listing pending Telegram jobs: {e}")
         return []
@@ -976,11 +1081,15 @@ def mark_job_notified(job_id: int, telegram: Optional[bool] = None, email: Optio
     conn = get_connection()
     try:
         cursor = conn.cursor()
+        now = time.time()
         updates = ["updated_at = ?"]
-        params: List[Any] = [time.time()]
+        params: List[Any] = [now]
         if telegram is not None:
             updates.append("notified_telegram = ?")
             params.append(1 if telegram else 0)
+            if telegram:
+                updates.append("notified_at = ?")
+                params.append(now)
         if email is not None:
             updates.append("notified_email = ?")
             params.append(1 if email else 0)

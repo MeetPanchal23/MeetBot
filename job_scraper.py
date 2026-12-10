@@ -44,17 +44,31 @@ HEADERS = {
 }
 
 # Location matching constants
-PRIMARY_CITIES = ("ahmedabad", "gandhinagar")
+PRIMARY_CITIES = ("ahmedabad", "gandhinagar", "sanand", "gift city")
 HYBRID_TOKENS = ("hybrid",)
 DISALLOWED_REMOTE_REGIONS = (
     "us only", "usa only", "united states", "u.s.", "canada", "uk only", "eu only",
-    "europe only", "europe", "north america", "latam", "emea", "apac only",
-    "germany", "austria", "switzerland", "berlin", "munich", "hamburg",
-    "netherlands", "france", "spain", "poland", "united kingdom",
-    "australia", "philippines", "singapore", "ukraine", "japan", "korea",
-    "romania", "brazil", "mexico", "argentina", "colombia", "americas",
-    "estonia", "portugal", "ireland", "italy", "sweden", "norway", "denmark"
+    "europe only", "europe", "north america", "south america", "latin america", "latam",
+    "emea", "americas", "amer", "apac only", "germany", "austria", "switzerland",
+    "berlin", "munich", "hamburg", "netherlands", "france", "spain", "poland",
+    "united kingdom", "london", "australia", "philippines", "singapore", "ukraine",
+    "japan", "tokyo", "korea", "romania", "brazil", "mexico", "argentina", "colombia",
+    "estonia", "portugal", "ireland", "italy", "sweden", "norway", "denmark",
+    "jordan", "israel", "dubai", "uae", "saudi", "malaysia", "indonesia", "vietnam",
+    "thailand", "taiwan", "hong kong", "china", "new zealand", "south africa",
+    "nigeria", "kenya", "turkey", "greece", "hungary", "czech", "belgium", "finland",
+    "new york", "san francisco", "palo alto", "seattle", "washington, d.c.", "boston",
+    "atlanta", "austin", "chicago", "los angeles", "toronto", "vancouver", "sydney"
 )
+FOREIGN_DESC_RESTRICTIONS = (
+    "us only", "u.s. only", "united states only", "must reside in the u.s",
+    "must be located in the us", "must be located in the united states",
+    "authorized to work in the u.s", "authorized to work in the united states",
+    "work authorization in the us", "eu residents only", "uk residents only",
+    "canada only", "must reside in europe", "must be based in the us",
+    "remote within the us", "remote in the us"
+)
+US_STATE_CITY_REGEX = re.compile(r",\s*(?:ny|ca|tx|wa|ma|il|ga|nc|va|co|fl|nj|pa|oh|az|mn|or|dc)\b", re.IGNORECASE)
 NON_TARGET_INDIAN_CITIES = (
     "noida", "gurgaon", "gurugram", "delhi", "new delhi", "pune", "mumbai",
     "navi mumbai", "thane", "bengaluru", "bangalore", "hyderabad", "chennai",
@@ -85,7 +99,9 @@ NON_TECH_EXCLUSIONS = (
     "business development", "sales", "telecaller", "digital marketing",
     "seo ", "social media", "content writer", "copywriter", "graphic design",
     "video editor", "ui/ux", "financial analyst", "accountant", "chartered accountant",
-    "customer support", "bpo", "wordpress only", "shopify", "picker", "packer",
+    "customer support", "customer service", "customer success", "technical support",
+    "l3 support", "office assistant", "virtual assistant", "executive assistant",
+    "administrative assistant", "bpo", "wordpress only", "shopify", "picker", "packer",
     "audio transcription", "data entry", "face deduplication"
 )
 
@@ -123,6 +139,7 @@ GREENHOUSE_BOARDS = [
     ("Figma", "figma"),
     ("Zscaler", "zscaler"),
     ("Rubrik", "rubrik"),
+    ("Druva", "druva"),
 ]
 
 LEVER_BOARDS = [
@@ -132,6 +149,20 @@ LEVER_BOARDS = [
     ("Zeta", "zeta"),
     ("Spotify", "spotify"),
     ("Palantir", "palantir"),
+]
+
+SMARTRECRUITERS_BOARDS = [
+    ("Bosch Group", "BoschGroup"),
+    ("Sutherland", "Sutherland"),
+]
+
+ASHBY_BOARDS = [
+    ("Supabase", "supabase"),
+    ("LangChain", "langchain"),
+    ("OpenAI", "openai"),
+    ("Replit", "replit"),
+    ("ElevenLabs", "elevenlabs"),
+    ("Perplexity", "perplexity"),
 ]
 
 
@@ -237,31 +268,41 @@ def verify_application_url(url: str, cache: Optional[Dict[str, bool]] = None) ->
 def matches_location_preference(location: str, title: str = "", description: str = "") -> Tuple[bool, str]:
     """
     Enforces Location Preferences:
-    - Ahmedabad, Gujarat
-    - Gandhinagar, Gujarat
-    - Remote — India (including Worldwide/APAC roles open to India)
-    - Hybrid — India (or Ahmedabad/Gandhinagar hybrid)
+    - Ahmedabad, Gandhinagar (including Sanand / GIFT City), Gujarat
+    - Remote — India (including Worldwide/Anywhere roles genuinely open to India)
+    - Hybrid — India (Ahmedabad / Gandhinagar / explicit India hybrid only)
     """
     loc_low = _clean_text(location).lower()
-    combined = f"{loc_low} {_clean_text(title).lower()} {_clean_text(description[:600]).lower()}"
+    desc_low = _clean_text(description[:900]).lower()
+    combined = f"{loc_low} {_clean_text(title).lower()} {desc_low[:600]}"
 
     has_primary_city = any(city in loc_low for city in PRIMARY_CITIES)
+    has_india = "india" in loc_low or "india" in _clean_text(title).lower()
     has_hybrid = any(tok in combined for tok in HYBRID_TOKENS)
-    has_remote = any(tok in loc_low for tok in ("work from home", "wfh", "remote", "anywhere", "worldwide", "pan india"))
+    has_remote = any(tok in loc_low for tok in ("work from home", "wfh", "remote", "anywhere", "worldwide", "pan india", "home based"))
 
-    # Reject explicit non-India countries/regions even if tagged remote
-    if any(bad in loc_low for bad in DISALLOWED_REMOTE_REGIONS) or re.search(r"\b(us|usa|uk|eu)\b", loc_low):
-        if "india" not in loc_low and "worldwide" not in loc_low and "anywhere" not in loc_low and not has_primary_city:
-            return False, ""
+    # Reject explicit non-India countries/regions/US-states even if tagged remote or hybrid
+    is_disallowed_loc = (
+        any(bad in loc_low for bad in DISALLOWED_REMOTE_REGIONS)
+        or bool(re.search(r"\b(us|usa|uk|eu|uae)\b", loc_low))
+        or bool(US_STATE_CITY_REGEX.search(loc_low))
+    )
+    if is_disallowed_loc and not has_india and "worldwide" not in loc_low and "anywhere" not in loc_low and not has_primary_city:
+        return False, ""
+
+    # Reject remote/worldwide posts whose description restricts eligibility to US/EU/UK/Canada only
+    if not has_primary_city and not has_india and any(r in desc_low for r in FOREIGN_DESC_RESTRICTIONS):
+        return False, ""
 
     if has_primary_city:
         mode = "Hybrid" if has_hybrid else ("Remote / Ahmedabad-Gandhinagar" if has_remote else "On-site")
         return True, mode
 
     if has_hybrid:
-        if "india" in combined or has_primary_city:
-            return True, "Hybrid"
-        if not any(c in loc_low for c in NON_TARGET_INDIAN_CITIES) and not any(bad in loc_low for bad in DISALLOWED_REMOTE_REGIONS):
+        if any(c in loc_low for c in NON_TARGET_INDIAN_CITIES) and not has_primary_city:
+            return False, ""
+        # Require explicit India/Gujarat signal for Hybrid (reject bare "Hybrid" or foreign hybrid cities)
+        if has_india or "india" in desc_low[:400]:
             return True, "Hybrid"
         return False, ""
 
@@ -363,6 +404,15 @@ INTERNSHALA_FEEDS = [
     ("https://internshala.com/jobs/react-js-jobs-in-ahmedabad/", "Internshala Jobs", False),
     ("https://internshala.com/jobs/software-development-jobs-in-gandhinagar/", "Internshala Jobs", False),
     ("https://internshala.com/jobs/web-development-jobs-in-gandhinagar/", "Internshala Jobs", False),
+    ("https://internshala.com/jobs/full-stack-development-jobs-in-gandhinagar/", "Internshala Jobs", False),
+    ("https://internshala.com/jobs/python-django-jobs-in-gandhinagar/", "Internshala Jobs", False),
+    ("https://internshala.com/jobs/react-js-jobs-in-gandhinagar/", "Internshala Jobs", False),
+    ("https://internshala.com/jobs/dot-net-jobs-in-ahmedabad/", "Internshala Jobs", False),
+    ("https://internshala.com/jobs/laravel-jobs-in-ahmedabad/", "Internshala Jobs", False),
+    ("https://internshala.com/jobs/artificial-intelligence-jobs-in-ahmedabad/", "Internshala Jobs", False),
+    ("https://internshala.com/jobs/machine-learning-jobs-in-ahmedabad/", "Internshala Jobs", False),
+    ("https://internshala.com/internships/artificial-intelligence-internship-in-ahmedabad/", "Internshala Internships", True),
+    ("https://internshala.com/internships/machine-learning-internship-in-ahmedabad/", "Internshala Internships", True),
     ("https://internshala.com/jobs/work-from-home-full-stack-development-jobs/", "Internshala Jobs", False),
     ("https://internshala.com/jobs/work-from-home-python-django-jobs/", "Internshala Jobs", False),
     ("https://internshala.com/jobs/work-from-home-react-js-jobs/", "Internshala Jobs", False),
@@ -493,7 +543,7 @@ def _fetch_single_greenhouse_board(board_tuple: Tuple[str, str]) -> List[JobList
         job = JobListing(
             title=_clean_text(item.get("title", "")),
             company=company_name,
-            location=loc_name or "Remote",
+            location=loc_name,
             description=desc_text,
             apply_url=abs_url,
             original_url=abs_url,
@@ -617,7 +667,9 @@ def fetch_remoteok_jobs(limit: int = 40) -> List[JobListing]:
     for item in items[1:limit + 1]:
         if not isinstance(item, dict):
             continue
-        loc = _clean_text(item.get("location", "")) or "Worldwide"
+        loc = _clean_text(item.get("location", ""))
+        if not loc:
+            continue
         s_min, s_max = item.get("salary_min"), item.get("salary_max")
         salary = f"${s_min:,} - ${s_max:,}/yr" if (s_min and s_max) else "Not disclosed"
         desc_text = _clean_text(BeautifulSoup(item.get("description", ""), "html.parser").get_text(" ", strip=True))[:1800]
@@ -809,7 +861,12 @@ FRESHERSWORLD_FEEDS = [
     "https://www.freshersworld.com/jobs/jobsearch/ai-ml-jobs-in-ahmedabad",
     "https://www.freshersworld.com/jobs/jobsearch/python-developer-jobs-in-ahmedabad",
     "https://www.freshersworld.com/jobs/jobsearch/full-stack-developer-jobs-in-ahmedabad",
+    "https://www.freshersworld.com/jobs/jobsearch/react-developer-jobs-in-ahmedabad",
+    "https://www.freshersworld.com/jobs/jobsearch/dot-net-developer-jobs-in-ahmedabad",
+    "https://www.freshersworld.com/jobs/jobsearch/php-developer-jobs-in-ahmedabad",
+    "https://www.freshersworld.com/jobs/jobsearch/software-developer-jobs-in-ahmedabad",
     "https://www.freshersworld.com/jobs/jobsearch/software-developer-jobs-in-gandhinagar",
+    "https://www.freshersworld.com/jobs/jobsearch/python-developer-jobs-in-gandhinagar",
 ]
 
 
@@ -855,6 +912,97 @@ def fetch_freshersworld_jobs() -> List[JobListing]:
 
 
 # =======================================================
+# SOURCE 11: SMARTRECRUITERS PUBLIC INDIA MNC API
+# =======================================================
+
+def _fetch_single_smartrecruiters_board(board_tuple: Tuple[str, str]) -> List[JobListing]:
+    company_name, slug = board_tuple
+    board_results: List[JobListing] = []
+    url = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?country=in&limit=30"
+    r = _request_with_retry(url, timeout=8)
+    if not r or r.status_code != 200:
+        return board_results
+    for item in r.json().get("content", []):
+        loc_obj = item.get("location") or {}
+        full_loc = _clean_text(loc_obj.get("fullLocation") or loc_obj.get("city") or "")
+        if loc_obj.get("remote"):
+            full_loc = f"{full_loc} (Remote)".strip() if full_loc else "Remote (India)"
+        elif loc_obj.get("hybrid"):
+            full_loc = f"{full_loc} (Hybrid)".strip() if full_loc else "Hybrid (India)"
+        pid = str(item.get("id") or "")
+        posting_url = f"https://jobs.smartrecruiters.com/{slug}/{pid}" if pid else ""
+        job = JobListing(
+            title=_clean_text(item.get("name", "")),
+            company=company_name,
+            location=full_loc,
+            description=_clean_text((item.get("department") or {}).get("label", "")),
+            apply_url=posting_url,
+            original_url=posting_url,
+            source=f"SmartRecruiters ({company_name})",
+            platform_job_id=pid,
+            posted_date=(item.get("releasedDate") or "")[:10],
+        )
+        filtered = classify_and_filter_job(job)
+        if filtered:
+            board_results.append(filtered)
+    return board_results
+
+
+def fetch_smartrecruiters_jobs() -> List[JobListing]:
+    results: List[JobListing] = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for batch in pool.map(_fetch_single_smartrecruiters_board, SMARTRECRUITERS_BOARDS):
+            results.extend(batch)
+    return results
+
+
+# =======================================================
+# SOURCE 12: ASHBY PUBLIC JOB BOARDS API
+# =======================================================
+
+def _fetch_single_ashby_board(board_tuple: Tuple[str, str]) -> List[JobListing]:
+    company_name, slug = board_tuple
+    board_results: List[JobListing] = []
+    url = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
+    r = _request_with_retry(url, timeout=8)
+    if not r or r.status_code != 200:
+        return board_results
+    for item in r.json().get("jobs", []):
+        if item.get("isListed") is False:
+            continue
+        loc = _clean_text(item.get("location") or "")
+        if item.get("isRemote") and "remote" not in loc.lower():
+            loc = f"Remote ({loc})" if loc else ""
+        desc = _clean_text(item.get("descriptionPlain") or "")[:1800]
+        job_url = item.get("jobUrl") or item.get("applyUrl") or ""
+        apply_u = item.get("applyUrl") or job_url
+        job = JobListing(
+            title=_clean_text(item.get("title", "")),
+            company=company_name,
+            location=loc,
+            description=desc,
+            apply_url=apply_u,
+            original_url=job_url,
+            source=f"Ashby ({company_name})",
+            platform_job_id=str(item.get("id", "")),
+            posted_date=(item.get("publishedAt") or "")[:10],
+            raw_tags=[t for t in (item.get("department"), item.get("team")) if t],
+        )
+        filtered = classify_and_filter_job(job)
+        if filtered:
+            board_results.append(filtered)
+    return board_results
+
+
+def fetch_ashby_jobs() -> List[JobListing]:
+    results: List[JobListing] = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for batch in pool.map(_fetch_single_ashby_board, ASHBY_BOARDS):
+            results.extend(batch)
+    return results
+
+
+# =======================================================
 # UNIFIED AGGREGATOR WITH SOURCE DIAGNOSTICS & LINK CHECK
 # =======================================================
 
@@ -874,6 +1022,8 @@ def fetch_all_jobs_with_report(
         ("Internshala", lambda: fetch_internshala_listings(enrich_details=enrich_internshala)),
         ("Greenhouse", fetch_greenhouse_jobs),
         ("Lever", fetch_lever_jobs),
+        ("SmartRecruiters", fetch_smartrecruiters_jobs),
+        ("Ashby", fetch_ashby_jobs),
         ("Remotive", fetch_remotive_jobs),
         ("RemoteOK", fetch_remoteok_jobs),
         ("Arbeitnow", fetch_arbeitnow_jobs),

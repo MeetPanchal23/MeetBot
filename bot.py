@@ -540,21 +540,36 @@ async def execute_job_hunter_scan(
 
             # SILENT ON EMPTY: If 0 new verified OPEN jobs, send NOTHING to Telegram or Gmail.
             notify_batch = []
-            if not open_to_notify:
-                stats["email_status"] = "No new verified OPEN jobs — silent (no notification sent)."
+            if open_to_notify:
+                def _priority_key(r: dict):
+                    loc = (r.get("location") or "").lower()
+                    local_tier = (
+                        2
+                        if any(c in loc for c in ("ahmedabad", "gandhinagar", "sanand", "gift city"))
+                        else (1 if "india" in loc or job_engine.is_mnc_company(r.get("company", ""), r.get("description", "")) else 0)
+                    )
+                    return (local_tier, r.get("first_posted_at") or "", int(r.get("match_score") or 0))
+
+                open_to_notify.sort(key=_priority_key, reverse=True)
+                seen_batch_companies = set(chat_cleaner.get_recently_notified_companies())
+                for rec in open_to_notify:
+                    comp_key = chat_cleaner.normalize_company_key(rec.get("company", ""))
+                    if comp_key and comp_key in seen_batch_companies:
+                        continue
+                    if comp_key:
+                        seen_batch_companies.add(comp_key)
+                    notify_batch.append(rec)
+                    if len(notify_batch) >= config.JOB_MAX_NOTIFY_PER_SCAN:
+                        break
+
+            if not notify_batch:
+                stats["email_status"] = "No new verified OPEN jobs from unseen companies — silent (no notification sent)."
                 logger.info(
                     f"[{trigger_mode} @ {ist_now}] Scanned {stats['total_scraped']} | "
                     f"Reverified: {stats['reverify'].get('checked', 0)} | "
-                    f"0 new OPEN matches (closed skipped: {stats['new_closed_skipped']}, uncertain: {stats['new_uncertain']}) -> Silent."
+                    f"0 new OPEN non-cooldown matches (closed skipped: {stats['new_closed_skipped']}, uncertain: {stats['new_uncertain']}) -> Silent."
                 )
             else:
-                # Prioritize newly published vacancies, then highest match score
-                open_to_notify.sort(
-                    key=lambda r: (r.get("first_posted_at") or "", r.get("match_score", 0)),
-                    reverse=True,
-                )
-                notify_batch = open_to_notify[: config.JOB_MAX_NOTIFY_PER_SCAN]
-
                 if notify_telegram:
                     for rec in notify_batch:
                         sent_cnt = await broadcast_job_alert(app, rec)
@@ -1087,6 +1102,22 @@ async def broadcast_message(app: Application, message: str, reply_markup: Inline
     return delivered
 
 
+_EMPTY_SCAN_MESSAGES = (
+    "🕵️‍♂️ <b>Still on the hunt, Meet!</b>\n<i>Checked Ahmedabad, Gandhinagar &amp; Remote India at {ist_now} — no new companies posted yet (skipping already-sent ones). Back in {interval_min} min!</i>",
+    "☕ <b>HRs seem to be on a chai break...</b>\n<i>Scanned all 12 job sources at {ist_now} — zero new companies this round. Next scan in {interval_min} min!</i>",
+    "🔍 <b>I am trying to find a new company for you...</b>\n<i>Checked all platforms at {ist_now} — no fresh verified openings right now. Next scan in {interval_min} min!</i>",
+    "🤖 <b>Radar running 24/7 (no repeats allowed!)</b>\n<i>Scanned Full Stack &amp; AI/ML boards at {ist_now} — waiting for new companies to post. Checking again in {interval_min} min!</i>",
+    "🚀 <b>Keeping your inbox spam-free!</b>\n<i>No brand-new Ahmedabad, Gandhinagar, or India Remote companies at {ist_now}. Next scan in {interval_min} min!</i>",
+    "🧠 <b>AI radar checked every corner...</b>\n<i>Recruiters are quiet at {ist_now}, no new openings yet. Grab a quick stretch — scanning again in {interval_min} min!</i>",
+)
+
+
+def _build_empty_scan_status_message(ist_now: str, interval_min: int, cycle: int) -> str:
+    """Rotates light, friendly status messages when a 15-min scan finds 0 new companies."""
+    idx = max(0, (int(cycle) - 1)) % len(_EMPTY_SCAN_MESSAGES)
+    return _EMPTY_SCAN_MESSAGES[idx].format(ist_now=ist_now, interval_min=interval_min)
+
+
 async def job_hunter_watcher_loop(app: Application):
     """
     Fully automatic 24/7 background scheduler (Asia/Kolkata).
@@ -1132,13 +1163,9 @@ async def job_hunter_watcher_loop(app: Application):
                     except Exception as pend_err:
                         logger.warning(f"Pending batch delivery note for job #{rec.get('id')}: {pend_err}")
 
-            # If still 0 new jobs sent in this 15-min cycle, notify Meet that scanning is actively running
+            # If still 0 new jobs sent in this 15-min cycle, notify Meet with a rotating status update
             if sent_tg == 0 and not stats.get("skipped_overlap"):
-                status_msg = (
-                    f"🔍 <b>I am trying to find a job for you...</b>\n"
-                    f"<i>Checked all platforms at {ist_now} — no new verified open roles right now. "
-                    f"Next scan in {interval_min} minutes.</i>"
-                )
+                status_msg = _build_empty_scan_status_message(ist_now, interval_min, cycle)
                 await broadcast_message(app, status_msg)
 
             _LAST_SCAN_AT = time.time()

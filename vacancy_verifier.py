@@ -294,6 +294,104 @@ def _check_lever_api(url: str) -> Optional[VacancyVerificationResult]:
         )
 
 
+def _check_smartrecruiters_api(url: str) -> Optional[VacancyVerificationResult]:
+    """Queries SmartRecruiters official postings API when URL is a SmartRecruiters job link."""
+    m = re.search(r"smartrecruiters\.com/([^/]+)/([0-9]+)", url, re.IGNORECASE)
+    if not m:
+        return None
+    company, job_id = m.group(1), m.group(2)
+    api_url = f"https://api.smartrecruiters.com/v1/companies/{company}/postings/{job_id}"
+    now = time.time()
+    try:
+        r = requests.get(api_url, headers=HEADERS, timeout=7)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict) and data.get("id") and data.get("name"):
+                return VacancyVerificationResult(
+                    vacancy_status=STATUS_OPEN,
+                    is_accepting_applications=True,
+                    http_status=200,
+                    confidence=0.95,
+                    evidence=f"SmartRecruiters API verified active posting #{job_id}",
+                    verified_at=now,
+                )
+        if r.status_code == 404:
+            return VacancyVerificationResult(
+                vacancy_status=STATUS_CLOSED,
+                is_accepting_applications=False,
+                http_status=404,
+                confidence=0.95,
+                evidence=f"SmartRecruiters API returned 404 for posting #{job_id}",
+                verified_at=now,
+            )
+        return VacancyVerificationResult(
+            vacancy_status=STATUS_UNDER_VERIFICATION,
+            is_accepting_applications=False,
+            http_status=r.status_code,
+            confidence=0.35,
+            evidence=f"SmartRecruiters API returned temporary HTTP {r.status_code}",
+            verified_at=now,
+        )
+    except requests.RequestException as e:
+        return VacancyVerificationResult(
+            vacancy_status=STATUS_UNDER_VERIFICATION,
+            is_accepting_applications=False,
+            http_status=0,
+            confidence=0.30,
+            evidence=f"SmartRecruiters API temporary network error: {e}",
+            verified_at=now,
+        )
+
+
+def _check_ashby_api(url: str) -> Optional[VacancyVerificationResult]:
+    """Queries Ashby public job-board API when URL is an Ashby job link."""
+    m = re.search(r"jobs\.ashbyhq\.com/([^/]+)/([0-9a-fA-F-]{8,})", url, re.IGNORECASE)
+    if not m:
+        return None
+    board, job_id = m.group(1), m.group(2)
+    api_url = f"https://api.ashbyhq.com/posting-api/job-board/{board}"
+    now = time.time()
+    try:
+        r = requests.get(api_url, headers=HEADERS, timeout=7)
+        if r.status_code == 200:
+            jobs = r.json().get("jobs", [])
+            for item in jobs:
+                if str(item.get("id", "")).lower() == job_id.lower() and item.get("isListed") is not False:
+                    return VacancyVerificationResult(
+                        vacancy_status=STATUS_OPEN,
+                        is_accepting_applications=True,
+                        http_status=200,
+                        confidence=0.95,
+                        evidence=f"Ashby API verified active posting {job_id}",
+                        verified_at=now,
+                    )
+            return VacancyVerificationResult(
+                vacancy_status=STATUS_CLOSED,
+                is_accepting_applications=False,
+                http_status=404,
+                confidence=0.92,
+                evidence=f"Ashby API no longer lists posting {job_id}",
+                verified_at=now,
+            )
+        return VacancyVerificationResult(
+            vacancy_status=STATUS_UNDER_VERIFICATION,
+            is_accepting_applications=False,
+            http_status=r.status_code,
+            confidence=0.35,
+            evidence=f"Ashby API returned temporary HTTP {r.status_code}",
+            verified_at=now,
+        )
+    except requests.RequestException as e:
+        return VacancyVerificationResult(
+            vacancy_status=STATUS_UNDER_VERIFICATION,
+            is_accepting_applications=False,
+            http_status=0,
+            confidence=0.30,
+            evidence=f"Ashby API temporary network error: {e}",
+            verified_at=now,
+        )
+
+
 def _has_active_apply_evidence(soup: BeautifulSoup, page_text_low: str, url: str) -> Tuple[bool, str]:
     """Inspects parsed HTML for genuine active application buttons, forms, or structured job markup."""
     # Internshala active indicator
@@ -519,7 +617,7 @@ def verify_vacancy_status(job_info: Dict[str, Any]) -> VacancyVerificationResult
             verified_at=now,
         )
 
-    # 1. Official ATS API verification first (Greenhouse / Lever)
+    # 1. Official ATS API verification first (Greenhouse / Lever / SmartRecruiters / Ashby)
     for u in urls_to_check:
         gh_res = _check_greenhouse_api(u)
         if gh_res:
@@ -527,6 +625,12 @@ def verify_vacancy_status(job_info: Dict[str, Any]) -> VacancyVerificationResult
         lv_res = _check_lever_api(u)
         if lv_res:
             return lv_res
+        sr_res = _check_smartrecruiters_api(u)
+        if sr_res:
+            return sr_res
+        ab_res = _check_ashby_api(u)
+        if ab_res:
+            return ab_res
 
     # 2. Fetch and inspect posting / application HTML page(s)
     last_result: Optional[VacancyVerificationResult] = None
